@@ -71,17 +71,17 @@ RUN curl -o /etc/yum.repos.d/swayfx.repo https://copr.fedorainfracloud.org/coprs
             intel-media-driver libndi-sdk ndi-sdk ndi-sdk-documentation \
             libva-intel-driver vlc \
             gstreamer1-plugin-libav libavcodec-freeworld gstreamer1-plugins-bad-freeworld \
-            libheif-freeworld && \
+            libheif-freeworld etcd && \
     dnf clean all
 
-# etcd is not currently packaged for F45
-ENV ETCD_VER=v3.7.2
-RUN curl -fL --retry 5 --retry-delay 3 \
-        -o /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz \
-        https://storage.googleapis.com/etcd/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz && \
-    tar xzf /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz -C /tmp --strip-components=1 --no-same-owner && \
-    install -m 0755 /tmp/etcd /tmp/etcdctl /tmp/etcdutl /usr/bin/ && \
-    rm -f /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz
+# obsolete but leaving for future packaging issues
+# ENV ETCD_VER=v3.7.2
+# RUN curl -fL --retry 5 --retry-delay 3 \
+#        -o /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz \
+#        https://storage.googleapis.com/etcd/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz && \
+#    tar xzf /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz -C /tmp --strip-components=1 --no-same-owner && \
+#    install -m 0755 /tmp/etcd /tmp/etcdctl /tmp/etcdutl /usr/bin/ && \
+#    rm -f /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz
 
 # TODO(bootc): AJA / DeckLink capture card support.
 # Blackmagic DeckLink ships a binary RPM (no Fedora package); AJA provides

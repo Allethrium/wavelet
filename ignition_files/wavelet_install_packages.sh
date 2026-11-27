@@ -492,23 +492,29 @@ pull_registry_images() {
 	    local media="/mnt/wavelet-offline"
 	    [[ -d "$media" ]] && mountpoint -q "$media" || media=""
 	    local loadedList=()
-	    for loaded in "${sourceList[@]}";do
-			if podman image exists "localhost/$loaded"; then
-				echo "	$loaded exists in localhost, continuing.."
-				loadedList+=("localhost/$loaded")
+	    for container in "${sourceList[@]}";do
+			if podman image exists "localhost/$container"; then
+				echo "	$container exists in localhost, continuing.."
+				loadedList+=("localhost/$container")
 			else
-				echo "	WARNING: localhost/$loaded not in local store, checking offline media for file match.."
-				if [[ -n "$media" && -f "$media/images/$loaded.oci.tar" ]]; then
-					echo "	Loading $loaded from offline media.."
-					if podman load -i "$media/images/$loaded.oci.tar"; then
-						echo "	Successfully loaded $loaded from media."
-						loadedList+=("localhost/$loaded")
+				echo "	WARNING: localhost/$container not in local store, checking offline media for file match.."
+				if [[ -n "$media" && -f "$media/images/$container.oci.tar" ]]; then
+					echo "	Loading $container from offline media.."
+					if podman load -i "$media/images/$container.oci.tar"; then
+						echo "	Successfully loaded $container from media."
+						loadedList+=("localhost/$container")
 					else
-						echo "	ERROR: failed to load $loaded from media, skipping."
-						return 1
+						if [[ "$container" == *"etcd"* ]]; then
+							# etcd container tagging is particularly stubborn
+							podman load -i "$media/images/$container.oci.tar"
+							podman tag quay.io/coreos/etcd:v3.7.2 etcd:latest
+						else
+							echo "	ERROR: failed to load $container from media, skipping."
+							return 1
+						fi
 					fi
 				else
-					echo "	WARNING: no media match for $loaded, skipping."
+					echo "	WARNING: no media match for $container, skipping."
 					return 1
 				fi
 			fi
@@ -521,6 +527,7 @@ pull_registry_images() {
 		echo "	Sources confirmed in local podman storage from offline media, proceeding.."
 	elif [[ "$externalReg" == "0" ]]; then
 		echo "Pulling container images from internet sources.."
+		# note some of these still have specific tags that don't work with :latest or no tag spec
 		local tls=""
 		sourceList+=("quay.io/coreos/etcd:v3.7.2")
 		sourceList+=("quay.io/coreos/coreos-installer:release")

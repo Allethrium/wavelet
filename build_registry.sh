@@ -145,15 +145,18 @@ pull_registry_images(){
 	# Work through our container image list, pull and tag to wavelet server registry
 	for source in "${sourceList[@]}"; do
 		sourceShort="${source##*/}"
+		sourceName="${sourceShort%%:*}"
 		if podman image exists "$source"; then
-			echo "${GREEN}	$source exists in localhost, skipping.." >> "$waveletdir/logs/build_registry.log ${NC}"
-		else
-			echo "	Processing container base image: ${source%%:*}"
-			podman pull "$source" >> "$waveletdir/logs/build_registry.log"
-			podman tag "$sourceShort" "localhost/${sourceShort%%:*}" >> "$waveletdir/logs/build_registry.log"
-			echo "	Pushing tagged image localhost/${sourceShort%%:*} to LAN registry.."
-			export_container_image "${sourceShort%%:*}"
+			# Ensure it is also retagged as :latest so downstream lookups are functional
+			if podman tag "$sourceShort" "localhost/${sourceName}" >> "$waveletdir/logs/build_registry.log" 2>&1; then
+				export_container_image "$sourceName"
+			fi
+			continue
 		fi
+		echo "	Processing container base image: ${source%%:*}"
+		podman pull "$source"
+		podman tag "$sourceShort" "localhost/${sourceName}" >> "$waveletdir/logs/build_registry.log"
+		export_container_image "$sourceName"
 	done
 }
 
