@@ -525,17 +525,19 @@ ipa_dns_tsig(){
 	mkdir -p "/etc/kea/tsig-keys"
 	local secret;
 	secret=$(tsig-keygen -a hmac-sha512 KEA-DHCP | awk '/secret/{gsub(/"/,"",$2); sub(/;$/,"",$2); print $2}')
+	# Kea's security policy refuses inline TSIG secret, key must be referenced via 0640 secrets file.
+	printf '%s' "$secret" > "/etc/kea/tsig-keys/KEA-DHCP.secret"
 	cat > "/etc/kea/tsig-keys/KEA-DHCP.json" <<EOF
 "tsig-keys": [
 	{
 		"name": "KEA-DHCP",
 		"algorithm": "hmac-sha512",
-		"secret": "$secret"
+		"secret-file": "/etc/kea/tsig-keys/KEA-DHCP.secret"
 	}
 ],
 EOF
 	chmod 0755 /etc/kea; chown -R kea:root /etc/kea; chmod -R 0640 /etc/kea/*
-	chmod 0755 /etc/kea/tsig-keys; chmod 0640 /etc/kea/tsig-keys/KEA-DHCP.json
+	chmod 0755 /etc/kea/tsig-keys; chmod 0640 /etc/kea/tsig-keys/KEA-DHCP.json /etc/kea/tsig-keys/KEA-DHCP.secret
 	# Allow DDNS updates from Kea to FreeIPA via dnzone policy
 	# Note this goes into the container /var/freeipa-data/etc folder!
 	echo "/* Wavelet ISC-Kea DHCP TSIG KEY */
