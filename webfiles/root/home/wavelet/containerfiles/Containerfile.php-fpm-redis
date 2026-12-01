@@ -1,15 +1,21 @@
-# Customizes php:cli with redis package utilizing PIE
+# Customizes php:fpm with the redis extension, installed via PIE (PECL is deprecated)
 
 # Note the container is designed to run in the http-php pod with appropriate volume mounts
 # Without these, the watch and core_processor will be unable to start
 
-FROM php:fpm
+FROM php:8.2-fpm
 
-RUN apt-get update && apt-get install -y \
+# Build toolchain (PIE needs phpize, autoconf, gcc, make, etc.) plus redis build deps (libssl-dev)
+RUN apt-get update && apt-get install -y --no-install-recommends \
         libssl-dev \
+        gcc make autoconf libtool pkg-config unzip \
         && rm -rf /var/lib/apt/lists/*
-RUN printf '\n' | pecl install redis
-# remember to add extension to ini.
-RUN echo "extension=redis.so" >> /usr/local/etc/php/php.ini
+
+# Copy the PIE binary from the official image (php runtime 8.1+ is provided by the base image)
+COPY --from=ghcr.io/php/pie:bin /pie /usr/local/bin/pie
+
+# Install redis via PIE; PIE auto-detects the Docker PHP image and runs docker-php-ext-enable
+RUN pie install --no-cache --auto-install-build-tools phpredis/phpredis
+
 COPY scripts/php_entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh

@@ -8,7 +8,8 @@
 
 # NOTE: builds on the _bootc-suffixed client image produced by Containerfile.bootc.coreos.overlay.client
 
-FROM containers-storage:localhost/coreos_overlay_client_bootc:latest AS server
+ARG REGISTRY=localhost:5000
+FROM ${REGISTRY}/coreos_overlay_client_bootc:latest AS server
 
 # dnf (image-build-time layering, bootc model) replaces
 # 'rpm-ostree install -A ... && ostree container commit'.

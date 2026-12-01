@@ -410,15 +410,15 @@ save_registry_images(){
     local dest="$1"
     mkdir -p "$dest"
     local images=(
-        "quay.io/coreos/etcd:v3.7.2"
-        "quay.io/coreos/coreos-installer:release"
-        "registry.fedoraproject.org/fedora:latest"
-        "docker.io/library/nginx:alpine"
-        "docker.io/library/php:fpm"
-        "docker.io/redis:latest"
-        "docker.io/library/httpd:latest"
-        "docker.io/library/registry:latest"
-        "quay.io/freeipa/freeipa-server:fedora-45"
+        "etcd:latest"
+        "coreos-installer:latest"
+        "fedora:latest"
+        "nginx:alpine"
+        "php:fpm"
+        "redis:latest"
+        "httpd:latest"
+        "registry:latest"
+        "freeipa-server:latest"
     )
     # Locally built images (exist as localhost/<name> after build_registry.sh)
     local overlay_suffix=""
@@ -437,16 +437,27 @@ save_registry_images(){
     local failed=0
     echo "	Saving base images as OCI archives.."
     for img in "${images[@]}"; do
-        # Prefer the localhost/<shortname> tag build_registry.sh created, so the
-        # archive round-trips with the tag the server expects; fall back to source ref.
+        # Always retag as localhost/container for downstream
         local short="${img##*/}"
         short="${short%%:*}"
-        local ref="localhost/$short"
-        podman image exists "$ref" || ref="$img"
+        local ref="localhost/$short:latest"
         if ! podman image exists "$ref"; then
-            echo -e "${RED}	Image $img not present in local podman store (run build_registry.sh first).${NC}"
-            failed=1
-            continue
+            # Locate the image under any of its other names (source ref or
+            # shortname-resolved upstream tag) and retag it to localhost.
+            local src=""
+            if podman image exists "$img"; then
+                src="$img"
+            else
+                # Ask the store for the image ID directly, bypassing shortname
+                # tag ambiguity.
+                src="$(podman images --format '{{.ID}}' --filter "reference=*/$short" | head -n1)"
+            fi
+            if [[ -z "$src" ]] || ! podman tag "$src" "$ref"; then
+                echo -e "${RED}	Image $img not present in local podman store (run build_registry.sh first).${NC}"
+                failed=1
+                continue
+            fi
+            echo "	  Retagged $src => $ref"
         fi
         echo "	  -> $ref  =>  $short.oci.tar"
         if ! podman save --format oci-archive -o "$dest/$short.oci.tar" "$ref"; then
@@ -457,16 +468,32 @@ save_registry_images(){
     done
     echo "	Saving built overlay/service images as OCI archives.."
     for name in "${built_images[@]}"; do
-        if podman image exists "localhost/$name"; then
-            echo "	  -> localhost/$name  =>  $name.oci.tar"
-            # oci-archive keeps the gzip-compressed layer blobs small for the USB.
-            if ! podman save --format oci-archive -o "$dest/$name.oci.tar" "localhost/$name"; then
-                echo -e "${RED}	  FAILED to save localhost/$name => $name.oci.tar${NC}"
-                rm -f "$dest/$name.oci.tar"
-                failed=1
+        # Same rule as the base images: the archive must round-trip as
+        # localhost/<name>:latest, so retag any FQDN-named build (e.g.
+        # $registry_addr/$name:latest from the registry push) before saving.
+        local ref="localhost/$name:latest"
+        if ! podman image exists "$ref"; then
+            local registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
+            local src=""
+            if podman image exists "$registry_addr/$name:latest"; then
+                src="$registry_addr/$name:latest"
+            elif podman image exists "localhost/$name"; then
+                src="localhost/$name"
+            else
+                src="$(podman images --format '{{.ID}}' --filter "reference=*/$name" | head -n1)"
             fi
-        else
-            echo -e "${RED}	Image localhost/$name not present (run build_registry.sh first).${NC}"
+            if [[ -z "$src" ]] || ! podman tag "$src" "$ref"; then
+                echo -e "${RED}	Image $name not present in local podman store (run build_registry.sh first).${NC}"
+                failed=1
+                continue
+            fi
+            echo "	  Retagged $src => $ref"
+        fi
+        echo "	  -> $ref  =>  $name.oci.tar"
+        # oci-archive keeps the gzip-compressed layer blobs small for the USB.
+        if ! podman save --format oci-archive -o "$dest/$name.oci.tar" "$ref"; then
+            echo -e "${RED}	FAILED to save $ref => $name.oci.tar${NC}"
+            rm -f "$dest/$name.oci.tar"
             failed=1
         fi
     done

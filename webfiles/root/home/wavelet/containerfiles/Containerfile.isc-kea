@@ -2,9 +2,19 @@
 # Containerized because of ISC's unfortunate choice of default paths
 # This prevents rpm-ostree from installing script hooks.
 FROM fedora:latest
+
+ENV ETCD_VER=v3.7.2
+
 RUN rm -rf /etc/yum.repos.d/fedora-cisco-openh264.repo && \
-    dnf install -y kea kea-hooks etcd && \
+    dnf install -y kea kea-hooks && \
     dnf clean all
+# The etcd package keeps getting removed from the fedora repos, install it manually.
+RUN curl -fL --retry 5 --retry-delay 3 \
+        -o /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz \
+        https://storage.googleapis.com/etcd/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz && \
+    tar xzf /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz -C /tmp --strip-components=1 --no-same-owner && \
+    install -m 0755 /tmp/etcd /tmp/etcdctl /tmp/etcdutl /usr/bin/ && \
+    rm -f /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz
 # Change user ID because 998:998 is already etc/polkit on host...
 RUN usermod -u 964 kea
 RUN chown -R kea:kea /var/run/kea

@@ -5,6 +5,7 @@
 
 RED="\033[0;31m"
 GREEN="\033[0;32m"
+YELLOW="\033[0;33m"
 NC="\033[0m"
 
 # FCOS stream.  F45+ is bootc-era.  MUST be passed as the 3rd argument:
@@ -12,6 +13,37 @@ NC="\033[0m"
 #export FCOS_STREAM
 
 USE_BOOTC="${USE_BOOTC:-1}"
+
+# Max attempts for any single build/pull/push before we give up
+MAX_RETRIES="${MAX_RETRIES:-3}"
+
+ETCD_SOURCE="quay.io/coreos/etcd:v3.7.2"
+
+fatal_container_error(){
+    # STDOUT error
+    echo -e "${RED}"
+    echo -e "	FATAL: container '$1' could not be $2 after ${MAX_RETRIES} attempts."
+    echo -e "	No installation can proceed without it.  Fix the underlying issue"
+    echo -e "	(e.g. build log at $waveletdir/logs/build_registry_$1.log) and rerun."
+    echo -e "${NC}"
+    exit 1
+}
+
+retry_container_op(){
+    # $1 = operation name (verb), $2 = image target, $3 = function to call, rest = args
+    local verb="$1" image="$2" fn="$3"
+    shift 3
+    local attempt
+    for (( attempt=1; attempt <= MAX_RETRIES; attempt++ )); do
+        if "$fn" "$@"; then
+            return 0
+        fi
+        if (( attempt < MAX_RETRIES )); then
+            echo -e "${YELLOW}	Retrying ($attempt/$MAX_RETRIES) to $verb $image..${NC}"
+        fi
+    done
+    fatal_container_error "$image" "$verb"
+}
 
 export_container_image(){
     local imageTarget="$1"
@@ -45,56 +77,77 @@ export_container_image(){
 }
 
 pull_from_registry(){
-    # If an image already exists in the LAN registry, ensure it also exists in the LOCAL podman store
+    # Ensure the LAN registry's copy of $imageTarget also exists in the LOCAL podman store.
     local imageTarget="$1"
     local registry_addr
     registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
     local registry_url="$registry_addr:5000"
-    if podman image exists "localhost/$imageTarget"; then
+    local ref="localhost/$imageTarget"
+    local local_digest reg_digest
+    local_digest="$(podman image inspect --format '{{index .Digest}}' "$ref" 2>/dev/null)"
+    # Resolve the registry's current digest for the tag (OCI manifest first, docker fallback).
+    reg_digest="$(curl -skI -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+        "https://${registry_url}/v2/${imageTarget}/manifests/latest" 2>/dev/null \
+        | awk 'tolower($1)=="docker-content-digest:"{print $2}' | tr -d '\r')"
+
+    if [[ -n "$local_digest" && "$local_digest" == "$reg_digest" ]]; then
+        echo -e "${GREEN}	$imageTarget already in sync with registry (digest $local_digest).${NC}"
         return 0
     fi
     echo "	Pulling $imageTarget from registry into local podman store.."
     if podman pull --tls-verify=false "$registry_url/$imageTarget:latest" >> "$waveletdir/logs/build_registry_$imageTarget.log" 2>&1; then
-        podman tag "$registry_url/$imageTarget:latest" "localhost/$imageTarget"
+        podman tag "$registry_url/$imageTarget:latest" "$ref"
         return 0
     fi
     echo -e "${RED}		Failed to pull $imageTarget from registry.${NC}"
+    retry_container_op "build" "$imageTarget" build_container_image "$imageTarget" "$containerFile" "$env"
     return 1
 }
 
 rebuild_container_image(){
+    # Ensure $imageTarget in the LAN registry.
+    # To save space, local storage should contain working copies only.
     local imageTarget="$1"
     local containerFile="$2"
     local env="$3"
     if [[ "${FORCE_BUILD:-0}" == "1" ]]; then
-        build_container_image "$imageTarget" "$containerFile" "$env"
+        retry_container_op "build" "$imageTarget" build_container_image "$imageTarget" "$containerFile" "$env"
         return $?
     fi
     local registry_addr
     registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
     local registry_url="$registry_addr:5000"
-    # Check if image exists in registry.
-    local manifest pushed_ts age_days
+    local ref="localhost/$imageTarget"
+
+    local local_digest local_pushed local_exists=0
+    if podman image inspect "$ref" >/dev/null 2>&1; then
+        local_exists=1
+        local_digest="$(podman image inspect --format '{{index .Digest}}' "$ref" 2>/dev/null)"
+        local_pushed="$(podman image inspect --format '{{index .Annotations "wavelet.pushed"}}' "$ref" 2>/dev/null)"
+    fi
+    local manifest reg_digest reg_pushed reg_exists=0
     manifest="$(curl -sk -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
         "https://${registry_url}/v2/${imageTarget}/manifests/latest" 2>/dev/null)"
     if echo "$manifest" | grep -q "schemaVersion"; then
-        pushed_ts="$(echo "$manifest" | jq -r '.annotations["wavelet.pushed"] // empty' 2>/dev/null)"
-        if [[ -n "$pushed_ts" && "$pushed_ts" =~ ^[0-9]+$ ]]; then
-            age_days=$(( ( $(date +%s) - pushed_ts ) / 86400 ))
-            if (( age_days < MAX_IMAGE_AGE_DAYS )); then
-                echo -e "${GREEN}	Image $imageTarget exists in registry and is ${age_days}d old (< ${MAX_IMAGE_AGE_DAYS}d), skipping build.${NC}"
-                pull_from_registry "$imageTarget"
-                return 0
-            fi
-            echo -e "	Image $imageTarget is ${age_days}d old (>= ${MAX_IMAGE_AGE_DAYS}d), rebuilding."
-        else
-            echo -e "${GREEN}	Image $imageTarget already exists in registry (no push stamp), skipping build.${NC}"
-            pull_from_registry "$imageTarget"
-            return 0
-        fi
+        reg_exists=1
+        reg_pushed="$(echo "$manifest" | jq -r '.annotations["wavelet.pushed"] // empty' 2>/dev/null)"
+        # Resolve the registry's actual digest for the tag.
+        reg_digest="$(curl -skI -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
+            "https://${registry_url}/v2/${imageTarget}/manifests/latest" 2>/dev/null \
+            | awk 'tolower($1)=="docker-content-digest:"{print $2}' | tr -d '\r')"
     fi
-    # If not in registry (or stale), build it
-    build_container_image "$imageTarget" "$containerFile" "$env"
+    # Neither copy exists anywhere -> must build from scratch.
+    if (( ! local_exists && ! reg_exists )); then
+        echo -e "	$imageTarget not found locally or in registry; building."
+        retry_container_op "build" "$imageTarget" build_container_image "$imageTarget" "$containerFile" "$env"
+        return $?
+    fi
+    # Local-only: we built/pulled it here but never pushed -> newest wins, export it.
+    if (( local_exists && ! reg_exists )); then
+        echo -e "${GREEN}	$imageTarget exists locally only; pushing to registry.${NC}"
+        retry_container_op "push" "$imageTarget" export_container_image "$imageTarget"
+        return $?
+    fi
 }
 
 build_container_image(){
@@ -109,9 +162,12 @@ build_container_image(){
         done
     fi
     echo -e "\n	Building container: $imageTarget"
+    local registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
+    build_args+=("--build-arg" "REGISTRY=$registry_addr:5000")
     if podman build -t "localhost/$imageTarget" \
     	--network=host \
         "${podman_env_args[@]}" \
+        "${build_args[@]}" \
         -v="$waveletdir/webfiles/root/home/wavelet/containerfiles:/mount:z" \
         -f "$waveletdir/webfiles/root/home/wavelet/containerfiles/$containerFile" \
         >> "$waveletdir/logs/build_registry_$imageTarget.log" 2>&1; then
@@ -123,6 +179,7 @@ build_container_image(){
         echo -e "${RED}		Failed to build $imageTarget${NC}"
         return 1
     fi
+    unset build_args
 }
 
 pull_registry_images(){
@@ -133,11 +190,13 @@ pull_registry_images(){
 	podman image prune -f >/dev/null 2>&1
 #	podman untag "localhost/$imageTarget"
 	sourceList=()
-  	sourceList+=("quay.io/coreos/etcd:v3.7.2")
+  	sourceList+=("$ETCD_SOURCE")
 	sourceList+=("quay.io/coreos/coreos-installer:release")
 	sourceList+=("registry.fedoraproject.org/fedora:latest")
 	sourceList+=("docker.io/library/nginx:alpine")
-	sourceList+=("docker.io/library/php:fpm")
+	# php:fpm currently has issues, locking to specific version 8.2
+	# pecl depreciated, uses PIE now, however other build issues re; PIE
+	sourceList+=("docker.io/library/php:8.2-fpm")
 	sourceList+=("docker.io/redis:latest")
 	sourceList+=("docker.io/library/httpd")
 	sourceList+=("docker.io/library/registry")
@@ -146,13 +205,6 @@ pull_registry_images(){
 	for source in "${sourceList[@]}"; do
 		sourceShort="${source##*/}"
 		sourceName="${sourceShort%%:*}"
-		if podman image exists "$source"; then
-			# Ensure it is also retagged as :latest so downstream lookups are functional
-			if podman tag "$sourceShort" "localhost/${sourceName}" >> "$waveletdir/logs/build_registry.log" 2>&1; then
-				export_container_image "$sourceName"
-			fi
-			continue
-		fi
 		echo "	Processing container base image: ${source%%:*}"
 		podman pull "$source"
 		podman tag "$sourceShort" "localhost/${sourceName}" >> "$waveletdir/logs/build_registry.log"
@@ -653,7 +705,7 @@ build_ffmpeg_rpm(){
 
 configure_registry(){
 	# Sets up the registry
-	mkdir -p "$HOME/.config/containers/systemd/registry/registry.conf.d"
+	mkdir -p "$HOME/.config/containers/registries.conf.d/"
 	mkdir -p "$HOME/.config/containers/systemd/registry/data"
  	arg="docker.io/library/registry:3"
  	cat > "$HOME/.config/containers/systemd/registry.container" <<-EOF
@@ -666,11 +718,11 @@ configure_registry(){
 		ContainerName=registry
 		Image=$arg
 		AutoUpdate=local
-		PublishPort=5000:5000/tcp
 		Network=host
 		# Needed to supress trace error logspam
 		Environment=REGISTRY_LOG_LEVEL=info
 		Environment=OTEL_TRACES_EXPORTER=none
+		Environment=REGISTRY_HTTP_ADDR=0.0.0.0:5000
 		Environment=REGISTRY_HTTP_TLS_CERTIFICATE=/certs/server.crt
 		Environment=REGISTRY_HTTP_TLS_KEY=/certs/server.key
 		Volume=%h/.config/containers/systemd/registry/data:/var/lib/registry:z
@@ -683,37 +735,53 @@ configure_registry(){
 		[Install]
 		WantedBy=multi-user.target
 	EOF
- 	cat > "$HOME/.config/containers/systemd/registry/registry.conf.d/01-local-registry.conf" <<-EOF
- 		[[registry]]
-		prefix = \"*.$(dnsdomainname)\"
-		location = \"https://$ip:5000\"
-		ca = [\"$HOME/.config/var/ssl/certs/ca.crt\"]
+ 	cat > "$HOME/.config/containers/registries.conf.d/01-local-registry.conf" <<-EOF
+		unqualified-search-registries = ["$ip:5000"]
+
+		[[registry]]
+		prefix = "$ip:5000"
+		location = "$ip:5000"
 
 		[[registry.mirror]]
-		location = \"docker.io\"
+		location = "docker.io"
 
 		[[registry.mirror]]
-		location = \"quay.io\"
+		location = "quay.io"
 
 		[[registry.mirror]]
-		location = \"registry.fedoraproject.org\"
+		location = "registry.fedoraproject.org"
 	EOF
-
+	podman system migrate
 	# Create directory for registry certificates
-	mkdir -p "$HOME/.config/containers/certs.d/$ip:5000"
 	mkdir -p "$HOME/.config/containers/certs.d/$(hostname -f):5000"
-	cp "$HOME/.config/var/ssl/certs/ca.crt" "$HOME/.config/containers/certs.d/$ip:5000/ca.crt"
 	cp "$HOME/.config/var/ssl/certs/ca.crt" "$HOME/.config/containers/certs.d/$(hostname -f):5000/ca.crt"
 	systemctl --user daemon-reload && systemctl --user restart registry.service
 	sleep 2
 	if curl -sk -q "https://$(hostname -f):5000/v2"; then
 		echo -e "${GREEN}Registry running and responding to curl!${NC}"
+		test_podman_registry || exit 1
 	else
 		echo -e "${RED}Registry not responding, restarting and trying again..${NC}"
 		systemctl --user restart registry.service
 		sleep 2
 		configure_registry
 	fi
+}
+
+test_podman_registry() {
+    local registry_addr
+    registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
+    local ref="${registry_addr}:5000/nonexistent:latest"
+    echo -e "${YELLOW}Testing Podman registry connectivity with ${ref}...${NC}"
+    local output
+    output=$(podman pull "$ref" 2>&1)
+    if echo "$output" | grep -qiE "manifest unknown|not found|unauthorized"; then
+        echo -e "${GREEN}Podman can talk to the registry.${NC}"
+        return 0
+    else
+        echo -e "${RED}Podman registry test failed: ${output}${NC}"
+        return 1
+    fi
 }
 
 check_firewall_ports() {

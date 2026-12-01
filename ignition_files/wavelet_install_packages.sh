@@ -504,6 +504,7 @@ pull_registry_images() {
 						echo "	Successfully loaded $container from media."
 						loadedList+=("localhost/$container")
 					else
+						# We may need to retag certain containers
 						if [[ "$container" == *"etcd"* ]]; then
 							# etcd container tagging is particularly stubborn
 							podman load -i "$media/images/$container.oci.tar"
@@ -556,42 +557,46 @@ pull_registry_images() {
 	fi
 
 	for source in "${sourceList[@]}"; do
-	(
-		# Perform pulls, in some modes the images will already exist and skip through.
-		echo "Starting pull for $source"
-		local retry=1
-		while (( retry <= max_retries )); do
-			if timeout $timeout podman pull "$source"; then
-				break
+		(
+			# Perform pulls, in some modes the images will already exist and skip through.
+			if podman image exists "localhost/$container"; then
+				echo "	$container already exists in localhost, continuing.."
+			else
+				echo "Starting pull for $source"
+				local retry=1
+				while (( retry <= max_retries )); do
+					if timeout $timeout podman pull "$source"; then
+						break
+					fi
+					echo "Pull attempt $retry failed for $source. Retrying in 5 seconds..."
+					sleep 5
+					retry=$((retry + 1))
+				done
+				if (( retry > max_retries )); then
+					echo "ERROR: Failed to pull $source after $max_retries attempts"
+					exit 1
+				fi
 			fi
-			echo "Pull attempt $retry failed for $source. Retrying in 5 seconds..."
-			sleep 5
-			retry=$((retry + 1))
-      	done
-		if (( retry > max_retries )); then
-			echo "ERROR: Failed to pull $source after $max_retries attempts"
-			exit 1
-		fi
-		shortSource="${source##*/}"
-		echo "Pushing container $source to $hostNameSys:5000/${shortSource%%:*}"
-		retry=1
-		while (( retry <= max_retries )); do
-			if timeout $timeout podman push "$source" "$hostNameSys:5000/${shortSource%%:*}"; then
-				break
+			shortSource="${source##*/}"
+			echo "Pushing container $source to $hostNameSys:5000/${shortSource%%:*}"
+			retry=1
+			while (( retry <= max_retries )); do
+				if timeout $timeout podman push "$source" "$hostNameSys:5000/${shortSource%%:*}"; then
+					break
+				fi
+				echo "Push attempt $retry failed for $hostNameSys/${shortSource%%:*}. Retrying in 5 seconds..."
+				sleep 5
+				retry=$((retry + 1))
+			done
+			if (( retry > max_retries )); then
+				echo "ERROR: Failed to push $source after $max_retries attempts"
+				exit 1
 			fi
-			echo "Push attempt $retry failed for $hostNameSys/${shortSource%%:*}. Retrying in 5 seconds..."
-			sleep 5
-			retry=$((retry + 1))
-		done
-		if (( retry > max_retries )); then
-			echo "ERROR: Failed to push $source after $max_retries attempts"
-			exit 1
+		) &
+		counter=$((counter + 1))
+		if (( counter % max_parallel == 0 )); then
+			wait
 		fi
-	) &
-	counter=$((counter + 1))
-	if (( counter % max_parallel == 0 )); then
-		wait
-	fi
 	done
 	wait
 }
