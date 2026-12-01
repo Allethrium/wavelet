@@ -177,10 +177,10 @@ detect_self(){
 				;;
 		esac
 	else
-		echo "		Provisioning is NOT complete, detecting self via system hostname.."
+		echo "	Provisioning is NOT complete, detecting self via system hostname.."
 		case "$(hostname)" in
-			svr*)	echo "		Server detected"; event_server;;
-			dec*)	echo "		Decoder detected"; event_decoder;;
+			svr*)	echo "	Server detected"; event_server;;
+			dec*)	echo "	Decoder detected"; event_decoder;;
 		esac
 	fi
 }
@@ -368,7 +368,7 @@ event_server(){
 }
 
 setup_httpd_quadlet(){
-	echo "		Generating Apache Podman container and systemd service file"
+	echo "	Generating Apache Podman container and systemd service file"
 	mkdir -p "/var/home/wavelet/.config/containers/systemd/"
 	# ref https://hub.docker.com/_/httpd
 	cat > "/var/home/wavelet/.config/containers/systemd/httpd.container" <<-EOF
@@ -409,7 +409,7 @@ setup_httpd_quadlet(){
 	# Note daemon-reload and service start handled in calling function
 }
 nginx_quadlets(){
-	echo "		Setting up NGINX + PHP-FPM quadlet.."
+	echo "	Setting up NGINX + PHP-FPM quadlet.."
 	cat > "/var/home/wavelet/.config/containers/systemd/php-fpm.container" <<-EOF
 		[Unit]
 		Description=PHP:FPM
@@ -676,10 +676,10 @@ event_client_control_server(){
 		-additional="SVR"
 }
 event_generate_codecEntries(){
-    echo "  Determining platform capabilities and enabling codecs"
+    echo "	Determining platform capabilities and enabling codecs"
     local test_video="/var/home/wavelet/config/test_input.mkv"
     local results_file="/var/home/wavelet/config/codec_scores.csv"
-    echo "Generating test video..."
+    echo "	Generating test video..."
     echo "CodecCmd,Status,FPS,Bitrate,CPU,SSIM,VMAF,LogFile" > "$results_file"
     generate_test_video "$test_video"
     declare -a codecsArray=(
@@ -712,6 +712,8 @@ event_generate_codecEntries(){
         # Kill any pre-existing UltraGrid processes
         pkill uv
         codec_name=$(sed -E 's/.*encoder=([^:]+).*/\1/' <<<"$codecCmd")
+        [[ "$codec_name" == "$codecCmd" ]] && codec_name="${codecCmd%%:*}"   # no encoder= present
+        codec_name="${codec_name//[:;]/_}"                                   # keep filename-safe
         encoded_video="/var/home/wavelet/config/${codec_name}_output.mp4"
         bitrate="N/A"
         fps="N/A"
@@ -719,7 +721,7 @@ event_generate_codecEntries(){
         ssim_score="N/A"
         vmaf_score="N/A"
         status="FAILED"
-        echo -e "\nTesting codec: $codec_name"
+        echo -e "\n	Testing codec: $codec_name"
         if output=$(test_with_ug "$test_video" "$codecCmd" "$encoded_video" "$codec_name"); then
             fps=$(echo "$output" | cut -d',' -f1 | cut -d':' -f2)
             bitrate=$(echo "$output" | cut -d',' -f2 | cut -d':' -f2)
@@ -748,8 +750,8 @@ event_generate_codecEntries(){
             # We might not use this but I am going to add it here for quick reference
             KEYNAME="/SYS/$codec_name"; KEYVALUE="$codecCmd"; write_etcd_global
         else
-            echo "Failed to encode with $codecCmd"
-            echo "OUTPUT LOG:"
+            echo "	Failed to encode with $codecCmd"
+            echo "	OUTPUT LOG:"
             echo "$output"
             status="FAILED"
         fi
@@ -757,7 +759,7 @@ event_generate_codecEntries(){
         echo "$output" > "$log_file"
 		echo "$codecCmd,$status,$fps,$bitrate,$cpuPct,$ssim_score,$vmaf_score,$log_file" >> "$results_file"
     done
-    echo "Codec testing complete. Results in $results_file"
+    echo "	Codec testing complete. Results in $results_file"
 }
 generate_test_video() {
     local output="$1"
@@ -771,7 +773,7 @@ generate_test_video() {
     # (temporal blocking on the "fast" codec modes), not just spatial.
     # Final format=yuv420p subsamples to the 4:2:0 real NDI/RTSP/USB encodes use, so
     # RGB-only codecs can't look flawless merely because they were only ever fed RGB.
-    echo "Running: ffmpeg -f lavfi -i smptehdbars -i testsrc2 -i mandelbrot -i gradients (animated quadrant composite) -t 5 -c:v mjpeg -pix_fmt rgb24 $output"
+    echo "	Running: ffmpeg -f lavfi -i smptehdbars -i testsrc2 -i mandelbrot -i gradients (animated quadrant composite) -t 5 -c:v mjpeg -pix_fmt rgb24 $output"
     ffmpeg -y \
         -f lavfi -i "smptehdbars=size=960x540:rate=60" \
         -f lavfi -i "testsrc2=size=960x540:rate=60" \
@@ -800,34 +802,34 @@ event_detect_hw_encode() {
     for codecCmd in "${hw_codecs[@]}"; do
         local codec_name; codec_name=$(sed -E 's/.*encoder=([^:]+).*/\1/' <<<"$codecCmd")
         local out_file="/var/home/wavelet/config/hw_test_${codec_name}.mp4"
-        echo "  Testing HW codec: $codec_name"
+        echo "	Testing HW codec: $codec_name"
         if output=$(test_with_ug "$test_video" "$codecCmd" "$out_file" "$codec_name"); then
             local fps; fps=$(echo "$output" | cut -d',' -f1 | cut -d':' -f2)
-            echo "  $codec_name succeeded (FPS: $fps)"
+            echo "	$codec_name succeeded (FPS: $fps)"
             if [[ -n "$fps" ]] && (( $(echo "$fps >= 20" | bc -l) )); then
                 # Quick SSIM check to catch pixel format / conversion issues
                 if ssim_test "$test_video" "$out_file" "$codec_name"; then
                     local ssim_result; ssim_result=$(echo "$output_ssim" | grep -oP 'SSIM\s*=\s*[\d.]+' | awk '{print $3}')
                     if (( $(echo "$ssim_result >= $ssim_threshold" | bc -l) )); then
                         KEYNAME="/HOSTS/$hostNameSys/control/hwEncode"; KEYVALUE="$codecCmd"; write_etcd_global
-                        echo "  Hardware encode enabled with $codec_name (SSIM: $ssim_result)"
+                        echo "	Hardware encode enabled with $codec_name (SSIM: $ssim_result)"
                         rm -f "$out_file"
                         return 0
                     else
-                        echo "  $codec_name SSIM too low ($ssim_result), trying next."
+                        echo "	$codec_name SSIM too low ($ssim_result), trying next."
                     fi
                 else
-                    echo "  SSIM test failed for $codec_name – likely conversion issues."
+                    echo "	SSIM test failed for $codec_name – likely conversion issues."
                 fi
             else
-                echo "  $codec_name too slow (FPS: $fps), trying next."
+                echo "	$codec_name too slow (FPS: $fps), trying next."
             fi
         else
-            echo "  $codec_name failed or unsupported."
+            echo "	$codec_name failed or unsupported."
         fi
         rm -f "$out_file"
     done
-    echo "  No usable hardware encoder found; falling back to software."
+    echo "	No usable hardware encoder found; falling back to software."
     KEYNAME="/HOSTS/$hostNameSys/control/hwEncode"; KEYVALUE=""; write_etcd_global
     rm -f "$test_video"
 }
@@ -884,7 +886,7 @@ test_with_ug() {
        grep -q "Requested parameters not supported" "$temp_log" ||
        grep -q "Warning: requested encoder" "$temp_log" ||
        grep -q "Unable to initialize" "$temp_log"; then
-        echo "UltraGrid encountered fatal errors"
+        echo "	UltraGrid encountered fatal errors"
         cat "$temp_log"
         return 1
     fi
@@ -907,7 +909,7 @@ test_with_ug() {
         if [[ $qualityResult == 0 ]]; then
           return 0
         else
-          echo "  SSIM or VMAF testing for this codec failed the required quality threshold. Disqualifying codec."
+          echo "	SSIM or VMAF testing for this codec failed the required quality threshold. Disqualifying codec."
           return 1
         fi
     else
@@ -935,7 +937,7 @@ runSSIMtest(){
 		echo "	SSIM average not found or invalid. Marking as failed."
 		status="FAILED"
 	else
-		echo "SSIM average: $ssim_avg"
+		echo "	SSIM average: $ssim_avg"
 		if (( $(echo "$ssim_avg < 0.90" | bc -l) )); then
 			echo "	SSIM average ($ssim_avg) below threshold (0.90). Marking as VISUAL_FAILED."
         	status="VISUAL_FAILED"
@@ -957,7 +959,7 @@ runVMAFtest(){
 	encoded_video="$2"
 	vmaf_log="$(mktemp --suffix=.json)"
 	# for VMAF testing, the distorted or encoded video must be input first!
-	echo "Testing VMAF: ffmpeg -y -i $encoded_video -i $test_video -filter_complex \"[0:v]setpts=PTS-STARTPTS[dist];[1:v]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=log_path=$vmaf_log:log_fmt=json\" -f null /dev/null"
+	echo "	Testing VMAF: ffmpeg -y -i $encoded_video -i $test_video -filter_complex \"[0:v]setpts=PTS-STARTPTS[dist];[1:v]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=log_path=$vmaf_log:log_fmt=json\" -f null /dev/null"
 	ffmpeg -y -i "$encoded_video" -i "$test_video" -filter_complex "[0:v]setpts=PTS-STARTPTS[dist];[1:v]setpts=PTS-STARTPTS[ref];[dist][ref]libvmaf=log_path=$vmaf_log:log_fmt=json" -f null - 2>&1 | tee "${vmaf_log}.ffmpeg.log"
 	if [ "${PIPESTATUS[0]}" -eq 0 ]; then
     	# VMAF outputs JSON format, extract the mean score
