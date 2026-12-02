@@ -407,20 +407,34 @@ save_iso_images(){
 save_registry_images(){
     # Save every image the server will need into $WORKDIR/offline/images/
     # Naming: images/<name>.oci.tar
+    # skopeo copies registry -> archive directly
     local dest="$1"
     mkdir -p "$dest"
+    local registry_addr="${REGISTRY_ADDR:-${DEPLOYMENT_IP:-}}"
+    if [[ -z "$registry_addr" ]]; then
+        echo -e "${RED}	No registry address (REGISTRY_ADDR/DEPLOYMENT_IP); cannot pull base images. Aborting.${NC}"
+        return 1
+    fi
+    if [[ "$registry_addr" =~ ^[0-9.]+$ ]] && ! getent hosts "$registry_addr" >/dev/null; then
+        echo -e "${RED}	Cannot resolve registry IP $registry_addr to a hostname; skopeo cannot use raw IPs.${NC}"
+        return 1
+    fi
+    if [[ "$registry_addr" =~ ^[0-9.]+$ ]]; then
+        registry_addr="$(getent hosts "$registry_addr" | awk '{print $2}' | head -n1)"
+    fi
     local images=(
-        "etcd:latest"
-        "coreos-installer:latest"
-        "fedora:latest"
-        "nginx:alpine"
-        "php:fpm"
-        "redis:latest"
-        "httpd:latest"
-        "registry:latest"
-        "freeipa-server:latest"
+        "etcd"
+        "coreos-installer"
+        "fedora"
+        "nginx"
+        "php"
+        "redis"
+        "httpd"
+        "registry"
+        "freeipa-server"
     )
-    # Locally built images (exist as localhost/<name> after build_registry.sh)
+    # Locally built images (build_registry.sh pushes them to the deployment
+    # registry; the local store is only a fallback if that pull fails).
     local overlay_suffix=""
     if [[ "${USE_BOOTC:-0}" == "1" ]]; then
         overlay_suffix="_bootc"
@@ -436,65 +450,47 @@ save_registry_images(){
     )
     local failed=0
     echo "	Saving base images as OCI archives.."
-    for img in "${images[@]}"; do
-        # Always retag as localhost/container for downstream
-        local short="${img##*/}"
-        short="${short%%:*}"
-        local ref="localhost/$short:latest"
-        if ! podman image exists "$ref"; then
-            # Locate the image under any of its other names (source ref or
-            # shortname-resolved upstream tag) and retag it to localhost.
-            local src=""
-            if podman image exists "$img"; then
-                src="$img"
-            else
-                # Ask the store for the image ID directly, bypassing shortname
-                # tag ambiguity.
-                src="$(podman images --format '{{.ID}}' --filter "reference=*/$short" | head -n1)"
-            fi
-            if [[ -z "$src" ]] || ! podman tag "$src" "$ref"; then
-                echo -e "${RED}	Image $img not present in local podman store (run build_registry.sh first).${NC}"
-                failed=1
-                continue
-            fi
-            echo "	  Retagged $src => $ref"
-        fi
-        echo "	  -> $ref  =>  $short.oci.tar"
-        if ! podman save --format oci-archive -o "$dest/$short.oci.tar" "$ref"; then
-            echo -e "${RED}	  FAILED to save $ref => $short.oci.tar${NC}"
-            rm -f "$dest/$short.oci.tar"
+    for name in "${images[@]}"; do
+        # Base images live in the local deployment registry (populated by
+        # build_registry.sh); pull straight from there into the archive.
+        echo "	  -> docker://$registry_addr:5000/$name:latest  =>  $name.oci.tar"
+        if ! skopeo copy --tls-verify=false \
+                "docker://$registry_addr:5000/$name:latest" \
+                "oci-archive:$dest/$name.oci.tar:localhost/$name:latest"; then
+            echo -e "${RED}	  FAILED to save $name => $name.oci.tar${NC}"
+            rm -f "$dest/$name.oci.tar"
             failed=1
         fi
     done
     echo "	Saving built overlay/service images as OCI archives.."
     for name in "${built_images[@]}"; do
-        # Same rule as the base images: the archive must round-trip as
-        # localhost/<name>:latest, so retag any FQDN-named build (e.g.
-        # $registry_addr/$name:latest from the registry push) before saving.
-        local ref="localhost/$name:latest"
-        if ! podman image exists "$ref"; then
-            local registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
+        # The archive must round-trip as localhost/<name>:latest
+        local archive="oci-archive:$dest/$name.oci.tar:localhost/$name:latest"
+        if [[ -n "$registry_addr" ]] && skopeo copy --tls-verify=false \
+                "docker://$registry_addr:5000/$name:latest" "$archive"; then
+            echo "	  -> docker://$registry_addr:5000/$name:latest  =>  $name.oci.tar"
+        else
+            # Fallback: retag whatever the store has and save from podman.
+            rm -f "$dest/$name.oci.tar"
+            local ref="localhost/$name:latest"
             local src=""
-            if podman image exists "$registry_addr/$name:latest"; then
+            if podman image exists "$ref"; then
+                :
+            elif podman image exists "$registry_addr/$name:latest"; then
                 src="$registry_addr/$name:latest"
             elif podman image exists "localhost/$name"; then
                 src="localhost/$name"
             else
                 src="$(podman images --format '{{.ID}}' --filter "reference=*/$name" | head -n1)"
             fi
-            if [[ -z "$src" ]] || ! podman tag "$src" "$ref"; then
-                echo -e "${RED}	Image $name not present in local podman store (run build_registry.sh first).${NC}"
+            if [[ -n "$src" ]] && podman tag "$src" "$ref" && \
+               podman save --format oci-archive -o "$dest/$name.oci.tar" "$ref"; then
+                echo "	  -> $src (local store)  =>  $name.oci.tar"
+            else
+                echo -e "${RED}	Image $name unavailable from registry or local store (run build_registry.sh first).${NC}"
+                rm -f "$dest/$name.oci.tar"
                 failed=1
-                continue
             fi
-            echo "	  Retagged $src => $ref"
-        fi
-        echo "	  -> $ref  =>  $name.oci.tar"
-        # oci-archive keeps the gzip-compressed layer blobs small for the USB.
-        if ! podman save --format oci-archive -o "$dest/$name.oci.tar" "$ref"; then
-            echo -e "${RED}	FAILED to save $ref => $name.oci.tar${NC}"
-            rm -f "$dest/$name.oci.tar"
-            failed=1
         fi
     done
     return $failed
@@ -530,7 +526,6 @@ download_offline_artifacts(){
     	echo "	Skipping UltraGrid checksum!"
     	return 0
     else
-		# Single shared downloader for the continuous AppImage
 		if ! get_ultragrid_appimage; then
 			echo -e "${RED}	UltraGrid continuous build unavailable; aborting.${NC}"
 			return 1
@@ -736,14 +731,14 @@ check_required_tools(){
     local missing=()
     # mkfs.ext4/gpg are only exercised by FULL mode, but failing up-front beats
     # discovering it after an hour of pulling container images.
-    for cmd in podman sfdisk sgdisk butane coreos-installer dd xorriso mkfs.vfat \
+    for cmd in podman skopeo sfdisk sgdisk butane coreos-installer dd xorriso mkfs.vfat \
                mkfs.ext4 blkid mcopy mmd gpg file curl; do
         command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
     done
     if [[ ${#missing[@]} -gt 0 ]]; then
         echo -e "${RED}Missing required tools: ${missing[*]}${NC}"
-        echo -e "${GREEN}Fedora/RHEL: sudo dnf install podman util-linux gdisk butane coreos-installer xorriso dosfstools e2fsprogs mtools gnupg file curl${NC}"
-        echo -e "${GREEN}Debian/Ubuntu: sudo apt install podman fdisk gdisk butane coreos-installer xorriso dosfstools e2fsprogs mtools gnupg file curl${NC}"
+        echo -e "${GREEN}Fedora/RHEL: sudo dnf install podman skopeo util-linux gdisk butane coreos-installer xorriso dosfstools e2fsprogs mtools gnupg file curl${NC}"
+        echo -e "${GREEN}Debian/Ubuntu: sudo apt install podman skopeo fdisk gdisk butane coreos-installer xorriso dosfstools e2fsprogs mtools gnupg file curl${NC}"
         return 1
     fi
 }

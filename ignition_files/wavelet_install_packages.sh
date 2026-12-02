@@ -1086,7 +1086,7 @@ fi
 
 # FULL ISO MODE: all provisioning data lives on the install USB's
 # "wavelet-offline" partition.
-if [[ "${DEPLOYMENT_MODE:-0}" == "FULL" ]]; then
+if [[ "${DEPLOYMENT_MODE:-0}" == "FULL" ]] && [[ $(hostname) == *"svr"* ]]; then
 	echo "	running offline install path.."
 	if ! full_iso_install "$1" "$2"; then
 		echo "	FULL install failed!  See log above."
@@ -1094,6 +1094,8 @@ if [[ "${DEPLOYMENT_MODE:-0}" == "FULL" ]]; then
 	fi
 	echo "	FULL install complete."
 	systemctl reboot
+else
+	echo "	offline install only runs on the server, continuing..."
 fi
 
 # Set timezone correctly for locale
