@@ -52,8 +52,7 @@ export_container_image(){
     registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
     local registry_url="$registry_addr:5000"
     echo -e "\n	Exporting $imageTarget to registry $registry_url"
-    # Stamp a push-time epoch into the image annotations so
-    # rebuild_container_image can do freshness checks
+    # Stamp a push-time epoch into the image annotations for freshness checks
     if podman image exists "localhost/$imageTarget"; then
         buildah config --annotation "wavelet.pushed=$(date +%s)" "localhost/$imageTarget" 2>/dev/null || \
             echo "	(note: could not stamp push-time annotation)"
@@ -105,8 +104,9 @@ pull_from_registry(){
 }
 
 rebuild_container_image(){
-    # Ensure $imageTarget in the LAN registry.
-    # To save space, local storage should contain working copies only.
+    # Ensure $imageTarget in the LAN registry.  We use this to generate a FULL ISO + in LAN deployment mode.
+    # To save drive space, local storage should contain working copies only.
+    # Not applicable to STANDALONE mode deployment
     local imageTarget="$1"
     local containerFile="$2"
     local env="$3"
@@ -300,10 +300,9 @@ get_fedora_keyring(){
 is_valid_ultragrid_appimage(){
 	local file="$1"
 	[[ -f "$file" ]] || return 1
-	# Must be an ELF binary...
+	# Check that this is an appropriate executable
 	[[ "$(head -c 4 "$file" 2>/dev/null)" == "$(printf '\x7fELF')" ]] || return 1
-	# ...and a real UltraGrid AppImage is tens of MB; anything smaller is an
-	# error/redirect page or truncated download.
+	# Test UltraGrid for > ~150mb size, sometimes wget can produce a 9 byte file and break everything.
 	local size
 	size="$(stat -c %s "$file" 2>/dev/null || stat -f %z "$file" 2>/dev/null)"
 	[[ -n "$size" ]] && (( size >= 50000000 )) || return 1
@@ -871,13 +870,7 @@ fi
 mkdir -p "$waveletdir/logs"
 exec >"$waveletdir/logs/build_registry.log" 2>&1
 
-# Max age (days) of an image in the registry before it is rebuilt.
-# Set MAX_IMAGE_AGE_DAYS=0 to always rebuild; FORCE_BUILD=1 forces one run.
 MAX_IMAGE_AGE_DAYS="${MAX_IMAGE_AGE_DAYS:-30}"
-#if [[ "$EUID" -ne 0 ]]; then
-#  	echo "	This script must be run with root access"
-#  	exit 1
-#fi
 
 if [[ "$(hostname)" == "localhost" ]]; then
 	echo -e "${RED}Your machine seems to be called localhost"

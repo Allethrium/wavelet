@@ -40,6 +40,7 @@ generate_ipaHost(){
 	factor2="$(echo "$factor2" | sha256sum | cut -d ' ' -f1)"
 	# Add IPA host principal (DNS should be fine here, so we don't need IP addresses)
 	# Since Kea DHCP may not have pushed the "correct" hostname to IPA, we force the host principal creation.
+
 	otp="$(ipa host-add "$targetHostName" --random --force | grep 'Random password: ')"
 	# Clean, then Base64 the random password as it may contain escapable chars
 	otp="${otp#*: }"; otp="$(echo -n "$otp" | base64 -w 0)"

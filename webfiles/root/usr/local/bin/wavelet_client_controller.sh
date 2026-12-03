@@ -23,12 +23,12 @@
 # This module should employ filtering to prevent malicious data being submitted from the UI, eventually.
 
 # Source files
-ETCDINTERACTIONHOOKS=""
+ETCDINTERACTIONMOD=""
 if [[ -f /var/wavelet_ramfs/etcd_interaction_hooks.sh ]]; then
 	source "/var/wavelet_ramfs/etcd_interaction_hooks.sh"
 	ETCDINTERACTIONMOD="/var/wavelet_ramfs/etcd_interaction_hooks.sh"
 else
-	source /usr/local/bin/etcd_interaction_hooks.sh
+	source "/usr/local/bin/etcd_interaction_hooks.sh"
 	ETCDINTERACTIONMOD="/usr/local/bin/etcd_interaction_hooks.sh"
 fi
 
@@ -221,7 +221,7 @@ process_hostlist() {
 	for cmd in "${write_cmds[@]}"; do
 		local k="${cmd%=*}"
 		local v="${cmd#*=}"
-		# Validate k and v to prevent etcd transaction injection
+		# Attempt to validate k and v to prevent etcd transaction injection
 		if [[ ! "$k" =~ ^/UI/HOSTS/[^/]+/control/[a-zA-Z0-9_-]+$ ]] || [[ ! "$v" =~ ^[a-zA-Z0-9_-]+$ ]]; then
 			echo "	ERR: Invalid characters in etcd transaction key/value, rejecting!"
 			return 1
@@ -262,7 +262,8 @@ event_group_host_reboot() {
 	fi
 	echo "	Rebooting all hosts for group $groupHash"
 	process_hostlist "rebootStatus" "1"
-	KEYNAME="$etcdKey"; write_etcd_global &
+	# reset the group key to 0
+	KEYNAME="$etcdKey"; KEYVALUE="0"; write_etcd_global &
 }
 event_group_host_reset() {
 	# Resets all hosts in the group
@@ -287,7 +288,8 @@ event_group_host_reveal() {
     ) &
 }
 event_group_liveStream() {
-	# Turns on group livestreaming (how are we going to handle this?)
+	# Turns on group livestreaming
+	# This is still a stub implementation, TBD
 	if [[ "$etcdValue" != "1" ]]; then
 		# disable liveStreaming
 		echo "	Disable livestreaming on this group.."
@@ -536,7 +538,7 @@ event_promote(){
 	# This is now checking and modifying the local host's /type key from what was set in the UI.
 	if [[ "$etcdValue" = "1" ]]; then
 		echo "		Switching to an encoder"
-		update_localConfig "HOST_TYPE"
+		updateLocalConfig "HOST_TYPE"
 		KEYNAME="/HOSTS/$hostNameSys/control/type"; KEYVALUE="enc"; write_etcd_global
 		# Launch detectV4l so that we generate a list of attached devices
 		"$WAVELET_DETECTV4L_MOD" "redetect"
@@ -584,7 +586,7 @@ event_promote(){
 		# An encoder will take no further action until it receives an actionable videoSource value from etcd.
 	else
 		echo "		Switching to become a decoder.."
-           update_localConfig "HOST_TYPE"
+           updateLocalConfig "HOST_TYPE"
 		KEYNAME="/HOSTS/$hostNameSys/control/type"; KEYVALUE="dec"; write_etcd_global
 		remove_associated_inputs
 		# Terminate encoder processes
@@ -641,6 +643,7 @@ toggle_userInterface() {
 	fi
 }
 toggle_screencast(){
+	# This is a stub implementation as there are many WiDi/Peering issues to overcome.
 	# Screencasting has been enabled for this client.  Implies already encoder.
 	# The button shouldn't appear on hosts without a capable WiFi card (control/screenCastCapable)
 	if [[ -f "/var/home/wavelet/config/screenCastActive" ]]; then
@@ -993,7 +996,7 @@ event_change_group(){
 	# If it doesn't, server conf will overwrite host conf.
 	KEYNAME="/HOSTS/$hostNameSys/control/GROUP"; KEYVALUE="$etcdValue"; write_etcd_global &
 	configKey="GROUP_HASH"
-	# Validate etcdValue to prevent sed injection (reject / and newlines)
+	# Attempt to  validate etcdValue to prevent an sed injection (reject / and newlines)
 	if [[ "$etcdValue" == *"/"* ]] || [[ "$etcdValue" == *$'\n'* ]] || [[ "$etcdValue" == *$'\r'* ]]; then
 		echo "	ERR: Invalid characters in group hash, rejecting!"
 		exit 0
@@ -1382,7 +1385,11 @@ run_decoder(){
 			videoSourceCmd="${videoSourceCmd%$'\n'}"
 			videoSourceCmd="${videoSourceCmd%$'\r'}"
 		done
-		# TODO - implement guards to prevent systemd unit injection.
+		# Attempt to prevent command injection here with newline/carriage return.
+		if [[ "$videoSourceCmd" == *$'\n'* || "$videoSourceCmd" == *$'\r'* ]]; then
+            echo "ERR: videoSourceCmd contains newline, refusing to write unit"
+            return 1
+        fi
 	fi
 	echo "	Parsed videoSourceConfig - Type: $videoSourceType, SubType: $videoSourceSubType, Active: $activeFlag"
 	echo "	Video Source Subtype: $videoSourceSubType"
@@ -1564,12 +1571,15 @@ regenerate_staticImage(){
 	echo "        Downloading static image video loop for local playback from $printvalue.."
 
 	# Validate etcd-supplied URL to prevent SSRF
-	if [[ "$printvalue" != https://* && "$printvalue" != http://localhost* && "$printvalue" != http://127.0.0.1* && "$printvalue" != http://$hostNameSys* ]]; then
-		echo "	ERR: Invalid static image URL, rejecting etcd-supplied URL!"
-		errorStatus="ERR: Invalid static image URL"
-		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="$errorStatus"; write_etcd_global &
-		return 1
-	fi
+	case "$printvalue" in
+		https://"$hostNameSys"/*) ;;
+		http://"$hostNameSys"/*) ;;
+		http://localhost/|http://localhost:*/|http://127.0.0.1/|http://127.0.0.1:*/) ;;
+		*)
+			echo "ERR: Invalid static image URL"
+			return 1
+			;;
+	esac
 
 	# We just grab the mp4 loop direct from the webserver URL, including the sha256 hash
 	while [[ $attempt -le $max_attempts ]]; do

@@ -605,7 +605,7 @@ put /HOSTS/$hostNameSys/confHash \"$checksum\"
 	KEYNAME="/HOSTS/$hostNameSys/wavelet_build_completed"; KEYVALUE="1"; write_etcd_global
 	sleep 1
 	# Ensure we hit the group videoSource key once to force a videoSourceConfig refresh
-	KEYNAME="/GROUPS/$groupHash/control/sourceHash"; KEYNAME="1"; write_etcd_global &
+	KEYNAME="/GROUPS/$groupHash/control/sourceHash"; KEYVALUE="1"; write_etcd_global &
 	echo "	System services and configuration keys generated, starting services now.."
 	event_server
 }

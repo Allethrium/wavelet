@@ -75,7 +75,7 @@ generate_tftpboot() {
 	# The Containerfile will generate an output direct to /var/lib/tftpboot with a populated set of UEFI secure boot files.
 	# Note that the shim may only load if the client host's BIOS/EFI is set to OS:Other -
 	# the shim may not work with the microsoft defaults on some machines without complaints.
-	# NOTE: --privileged is used here to allow the container to access network/boot files and generate the tftpboot directory structure.
+	# -privileged is used here to allow the container to access network/boot files and generate the tftpboot directory structure.
 	# This is necessary for the tftpboot generation process but should be documented as a security consideration.
 	if [[ "$retry_count" -ge "$max_retries" ]]; then
 		echo "	ERR: TFTPboot generation failed after $max_retries attempts, aborting."
@@ -95,17 +95,25 @@ generate_tftpboot() {
 			generate_tftpboot "$retry_count"
 			return $?
 		fi
-	elif [[ -n "$DEPLOYMENT_REGISTRY" ]]; then
+	elif [[ "$DEPLOYMENT_MODE" == "LAN" || -n "$DEPLOYMENT_REGISTRY" ]]; then
 		echo "	Pulling prebuilt container image from LAN registry server.."
-		if podman run --privileged --security-opt label=disable -v /var/lib:/tmp/ "$DEPLOYMENT_REGISTRY/tftpboot"; then
-			echo "	TFTPboot directory generated! Continuing.."
-			return 0
-		else
-			echo "	ERR:  issue pulling container.  Attempting to build tftpboot container image and execute locally.."
-			(( retry_count++ ))
-			generate_tftpboot "$retry_count"
-			return $?
-		fi
+		# Try the deployment registry, then our own local registry, then local storage
+		local tftp_refs=()
+		[[ -n "$DEPLOYMENT_REGISTRY" ]] && tftp_refs+=("$DEPLOYMENT_REGISTRY/tftpboot")
+		tftp_refs+=("$(hostname):5000/tftpboot" "localhost/tftpboot")
+		local tftp_ref
+		for tftp_ref in "${tftp_refs[@]}"; do
+			echo "	Trying tftpboot image: $tftp_ref"
+			if podman run --privileged --security-opt label=disable -v /var/lib:/tmp/ "$tftp_ref"; then
+				echo "	TFTPboot directory generated! Continuing.."
+				return 0
+			fi
+			echo "	ERR:  issue running $tftp_ref, trying next source.."
+		done
+		echo "	ERR:  all tftpboot sources failed.  Attempting to build tftpboot container image and execute locally.."
+		(( retry_count++ ))
+		generate_tftpboot "$retry_count"
+		return $?
 	else
 		echo "	Building tftpboot container image and executing.."
 		if podman build --tag localhost/tftpboot -f /home/wavelet/containerfiles/Containerfile.tftpboot; then
@@ -219,6 +227,29 @@ verify_coreos_signatures() {
 	return 0
 }
 
+resolve_coreos_installer_image(){
+	# Pick a resolvable coreos-installer image
+	if [[ "${DEPLOYMENT_MODE:-}" == "FULL" ]]; then
+		candidates+=("localhost/coreos-installer:latest")
+	elif [[ -n "${DEPLOYMENT_REGISTRY:-}" || "${DEPLOYMENT_MODE:-}" == "LAN" ]]; then
+		# LAN: the deployment registry is reachable via DEPLOYMENT_IP mapping
+		[[ -n "${DEPLOYMENT_REGISTRY:-}" ]] && candidates+=("${DEPLOYMENT_REGISTRY}/coreos-installer:latest")
+		candidates+=("$(hostname):5000/coreos-installer:latest")
+	fi
+	candidates+=("$(hostname -f 2>/dev/null)/coreos-installer:latest" "localhost/coreos-installer:latest")
+	local ref
+	for ref in "${candidates[@]}"; do
+		[[ -n "$ref" ]] || continue
+		if podman image exists "$ref"; then
+			echo "$ref"
+			return 0
+		fi
+	done
+	# Nothing local: accept the first candidate and let podman resolve it
+	# through registries.conf (IP-based in LAN mode).
+	echo "${candidates[0]}"
+}
+
 pull_coreos_files() {
 	# Acquires all the container layers either pre-built or constructs them locally.
 	dir="/var/home/wavelet/setup"
@@ -264,28 +295,41 @@ pull_coreos_files() {
 		# read it (the offline media is mounted read-only).
 		iso_path="$dir/$(basename "$iso")"
 		cp "$iso" "$iso_path"
-	elif [[ -n "$DEPLOYMENT_REGISTRY" ]]; then
+	elif [[ "$DEPLOYMENT_MODE" == "LAN" || -n "$DEPLOYMENT_REGISTRY" || -n "$DEPLOYMENT_IP" ]]; then
 		# We are running a deployment from a deployment server, build_registry.sh stages the
 		# ISO into the httpd www root, so we only ever fetch that one file.
-		cp "/etc/docker/certs.d/$DEPLOYMENT_IP:5000/ca.crt" "/var/home/wavelet/config/deployment_ca.crt"
-		caCertLocation="/var/home/wavelet/config/deployment_ca.crt"
+		# Never fall through to the internet in LAN mode
+		if [[ -z "$DEPLOYMENT_IP" ]]; then
+			echo "  ERR: LAN deployment mode set but DEPLOYMENT_IP is not defined in wavelet.conf!"
+			echo "  ERR: Cannot fetch CoreOS ISO without the LAN httpd server. Aborting."
+			return 1
+		fi
+		# The CA cert is optional
+		local curl_tls_opts=()
+		if cp "/etc/docker/certs.d/$DEPLOYMENT_IP:5000/ca.crt" "/var/home/wavelet/config/deployment_ca.crt" 2>/dev/null; then
+			caCertLocation="/var/home/wavelet/config/deployment_ca.crt"
+			curl_tls_opts=(--cacert "$caCertLocation")
+		else
+			echo "  WARN: no ca.crt for $DEPLOYMENT_IP:5000 found, using -k (LAN-only self-signed cert)."
+			curl_tls_opts=(--insecure)
+		fi
 		HTTPD_SERVER="https://$DEPLOYMENT_IP:8443"
 		echo "	Pulling CoreOS live ISO from LAN httpd server: $HTTPD_SERVER"
 		# Find the newest live-iso in the httpd root listing.
 		local iso_name
-		iso_name="$(curl --cacert "$caCertLocation" -s "$HTTPD_SERVER" | sed -n 's/.*href="\([^"]*\)".*/\1/p' | grep -E 'fedora-coreos-.*-live-iso\.x86_64\.iso$' | sort -V | tail -n1)"
+		iso_name="$(curl "${curl_tls_opts[@]}" -sf "$HTTPD_SERVER" | sed -n 's/.*href="\([^"]*\)".*/\1/p' | grep -E 'fedora-coreos-.*-live-iso\.x86_64\.iso$' | sort -V | tail -n1)"
 		if [[ -z "$iso_name" ]]; then
 			echo "  ERR: No CoreOS live ISO found on LAN httpd server $HTTPD_SERVER!"
 			return 1
 		fi
 		echo "	Downloading ISO: $HTTPD_SERVER/$iso_name"
 		rm -f "$dir/$iso_name"
-		if ! curl --cacert "$caCertLocation" -s -o "$dir/$iso_name" "$HTTPD_SERVER/$iso_name"; then
+		if ! curl "${curl_tls_opts[@]}" -sf -o "$dir/$iso_name" "$HTTPD_SERVER/$iso_name"; then
 			echo "  ERR: Failed to download CoreOS live ISO from LAN server!"
 			return 1
 		fi
 		# Fetch the detached signature for the ISO and verify it
-		if ! curl --cacert "$caCertLocation" -s -o "$dir/$iso_name.sig" "$HTTPD_SERVER/$iso_name.sig"; then
+		if ! curl "${curl_tls_opts[@]}" -sf -o "$dir/$iso_name.sig" "$HTTPD_SERVER/$iso_name.sig"; then
 			echo "  WARN: Could not fetch .sig for $iso_name from LAN server."
 		fi
 		iso_path="$dir/$iso_name"
@@ -307,8 +351,10 @@ pull_coreos_files() {
 		# We need to "jog" DNS resolution
 		ping -c 4 quad9.org
 		# Download the ISO (signature verification enabled by default).
+		local installer_image
+		installer_image="$(resolve_coreos_installer_image)"
 		podman run --security-opt label=disable --pull=always --rm -v "$dir":/data -w /data \
-			"$(hostname -f)/coreos-installer:latest" download -s stable -a x86_64 -p metal -f iso
+			"$installer_image" download -s stable -a x86_64 -p metal -f iso
 		iso_path="$(find "$dir" -maxdepth 1 -name 'fedora-coreos-*-live-iso.x86_64.iso' | sort -V | tail -n1)"
 	fi
 	# Converge: extract the PXE boot files from the ISO we have on hand.
@@ -316,9 +362,8 @@ pull_coreos_files() {
 	rm -f "$dir"/fedora-coreos-*-vmlinuz \
 	      "$dir"/fedora-coreos-*-initrd.img \
 	      "$dir"/fedora-coreos-*-rootfs.img
-	# Pick the coreos-installer image the same way the tftpboot step does:
 	local installer_image
-	installer_image="$(hostname -f)/coreos-installer:latest"
+	installer_image="$(resolve_coreos_installer_image)"
 	local extract_tmp
 	extract_tmp="$(mktemp -d)"
 	if podman run --security-opt label=disable --rm \

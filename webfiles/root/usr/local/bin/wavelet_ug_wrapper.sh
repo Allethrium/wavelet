@@ -29,12 +29,35 @@ else
 	exit 1
 fi
 
+ug_dedup_filter(){
+	# When a run of identical lines ends, a tally line is emitted:
+	#     <original line> (repeated N more times)
+	# Runs are flushed when the stream ends
+	local prev="" count=0
+	local line
+	while IFS= read -r line; do
+		if [[ "$line" == "$prev" ]]; then
+			(( count++ ))
+			continue
+		fi
+		if (( count > 1 )); then
+			printf '%s (repeated %d more times)\n' "$prev" "$((count - 1))"
+		fi
+		printf '%s\n' "$line"
+		prev=$line
+		count=1
+	done
+	if (( count > 1 )); then
+		printf '%s (repeated %d more times)\n' "$prev" "$((count - 1))"
+	fi
+}
+
 cleanup(){
 	local sig="${1:-EXIT}"
 	trap - EXIT TERM INT USR1
 	echo "Cleanup triggered by $sig - terminating child processes..." >&2
 	/bin/systemd-notify "STOPPING=1"
-	for pid in "$TAIL_PID" "$UG_PID"; do
+	for pid in "$DEDUP_FILTER_PID" "$TAIL_PID" "$UG_PID"; do
 		(( pid > 0 )) && kill -TERM "$pid" 2>/dev/null
 	done
 	# Give UG up to ~1s (TimeoutStopSec is 2s), then force.
@@ -47,6 +70,7 @@ cleanup(){
 		(( pid > 0 )) && kill -KILL "$pid" 2>/dev/null
 	done
 	[[ -f "$UG_LOG_FILE" ]] && rm -f "$UG_LOG_FILE"
+	[[ -n "${ugFifo:-}" ]] && rm -f "$ugFifo"
 }
 
 
@@ -62,11 +86,17 @@ start_ultragrid(){
 	# Note that the UG_ARGUMENTS parsed from the client controller are also different here
 	# Note this is a .5s timeout to start UG, not a 5second timeout.
     timeout=5
+	# UG -> dedup filter -> ugDirect.log.  FIFO keeps $! as UG's PID.
+	ugFifo="/var/home/wavelet/logs/ugDirect.fifo.$$"
+	mkfifo "$ugFifo"
+	ug_dedup_filter < "$ugFifo" > /var/home/wavelet/logs/ugDirect.log 2>&1 &
+	DEDUP_FILTER_PID=$!
+	exec {ugFifoFd}> "$ugFifo"
 	if [[ -n "${ISOLATED_CPU:-}" ]]; then
 		local cpuList="${ISOLATED_CPU//[[:space:]]/}"
-		taskset -c "$cpuList" "$binaryPath" "${UG_ARGUMENTS[@]}" > /var/home/wavelet/logs/ugDirect.log 2>&1 &
+		taskset -c "$cpuList" "$binaryPath" "${UG_ARGUMENTS[@]}" >&"$ugFifoFd" 2>&1 &
 	else
-		"$binaryPath" "${UG_ARGUMENTS[@]}" > /var/home/wavelet/logs/ugDirect.log 2>&1 &
+		"$binaryPath" "${UG_ARGUMENTS[@]}" >&"$ugFifoFd" 2>&1 &
 	fi
 	UG_PID=$!
     if [[ -z "$swaySocket" ]]; then
@@ -184,25 +214,9 @@ maintenanceTask(){
 }
 
 inputError(){
-	# Design note:
 	# This function is the input error handler.
-	# It starts a timer and generates counts for each error class that is produced.
-	# The assumption is that error generation is "bursty" in nature and multiple errors
-	# will appear in a short space of time.  They must all be noted, but they cannot produce
-	# etcd/notification events for each error because that may occur multiple times per second and create
-	# additional load for the client, resulting in performance issue, glitches and journald/etcd spam.
 	local errorCase="$1"
 	local timer_elapsed stage level
-
-	# Design note:
-	# Classify the error case up front, BEFORE any timer/notification machinery.
-	# Some error classes are EXPECTED / benign for a short window during normal
-	# operation — for example LAVC_DATA, which commonly produces a full GOP worth
-	# of "Invalid data" lines before the first keyframe arrives on an excl_init
-	# switch.  Within LAVC_GRACE_SECONDS such errors are suppressed (they recur
-	# many times per second and must not spam journald/etcd or drive the
-	# escalation timer).  If an error class spams past its grace window, it is
-	# treated as genuine and falls through to the normal escalation logic below.
 	case "$errorCase" in
 		LAVC_DATA)
 			if [[ -z "${errorSince[$1]:-}" ]]; then
@@ -366,21 +380,13 @@ process_fecData(){
 }
 
 # Rotation policy for the wrapper's own log and the raw UltraGrid (ugDirect) log.
-# Both files live under /var/home/wavelet/logs/ and grow without bound on long
-# or heavily-erroring runs, so we rotate them in-place, size-based, with no
-# external logrotate/timer dependency.
 LOG_ROTATE_BYTES=10485760          # 10 MB
 LOG_ROTATE_KEEP=5                  # retain .1 .. .5
-# LAVC "Invalid data" errors are expected while a new stream/keyframe settles in
-# after an excl_init switch.  Only past this window is a sustained LAVC_DATA
-# flood treated as a genuine encoder-side corruption problem.
+# LAVC "Invalid data" errors are expected for a brief moment
 LAVC_GRACE_SECONDS=2
 
 rotate_log_file(){
-	# copytruncate-style rotation for the wrapper's own UltraGrid.log.  Because the
-	# wrapper's fd is redirected (exec >> UltraGrid.log), we cannot simply move the
-	# file away or the running fd keeps writing to the (now-rotated) inode.  We copy
-	# the current contents out to .1 and truncate the original in place.
+	# copytruncate-style rotation for the wrapper's own UltraGrid.log.
 	local f="$1"
 	if [[ -f "$f" ]] && (( "$(stat -c%s "$f")" > LOG_ROTATE_BYTES )); then
 		# Shift retained copies: N -> N+1, dropping the oldest (LOG_ROTATE_KEEP).
@@ -398,12 +404,7 @@ rotate_log_file(){
 }
 
 rotate_ug_log(){
-	# Raw UltraGrid output.  The child binary writes through the ugDirect.log symlink
-	# into our current mktemp file (UG_LOG_FILE), and tail -F follows the same path.
-	# Both reference the same inode, so we copytruncate in place: copy the current
-	# contents out to a persistent ugDirect.log.N, then truncate UG_LOG_FILE.  The
-	# child's already-open fd and the tail follower both keep working across the
-	# truncation with zero interruption to the live pipeline.
+	# Raw UltraGrid output.
 	if [[ -f "$UG_LOG_FILE" ]] && (( "$(stat -c%s "$UG_LOG_FILE")" > LOG_ROTATE_BYTES )); then
 		# Shift retained copies of the raw log.
 		local i=$((LOG_ROTATE_KEEP - 1))
@@ -541,4 +542,7 @@ done
 
 wait "$UG_PID"
 UG_EXIT_CODE=$?
+# Release the FIFO so the dedup filter sees EOF and flushes its final tally.
+exec {ugFifoFd}>&-
+wait "$DEDUP_FILTER_PID" 2>/dev/null
 echo "UltraGrid exited with code $UG_EXIT_CODE" | systemd-cat -t "UltraGrid"

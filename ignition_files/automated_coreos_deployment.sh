@@ -325,7 +325,6 @@ configure_ignition(){
 		dir,/var/lib/systemd/linger/wavelet,0755,,root,root,
 		dir,/var/lib/systemd/linger/wavelet-root,0755,,root,root,
 	EOF
-	# Customize launching kernel args, this will accelerate the bootup as NetworkManager-wait-online won't hang for 30+s
 	subnet="${SUBNET:-255.255.255.0}"
 	echo "	Applying kernel args: ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none"
 	sed -i "s|ip=192.168.1.32::192.168.1.1:255.255.255.0::none|ip=${SVR_IP}::${SVR_GW}:${subnet}::none rd.net.timeout.carrier=3000 rd.net.timeout.ifup=5|g" ${INPUTFILES}
@@ -337,6 +336,12 @@ configure_ignition(){
 	ignition_file="$scratchDir/server.ign"
 	echo -e "\n${GREEN} ***Customization complete, ignition file generated at ${ignition_file}..*** \n${NC}"
 	# Restore the original working directory so subsequent code is deterministic.
+	# Customize launching kernel args, this will accelerate the bootup as NetworkManager-wait-online won't hang for 30+s
+	if [[ "$DEPLOYMENT_MODE" != "STANDALONE" ]]; then
+		# We also disable it for good measure
+		echo "	Standalone mode not in operation, disabling NetworkManager-wait-online.service"
+		systemctl disable NetworkManager-wait-online.service --now
+	fi
 	cd "$startDir" || echo -e "${RED}WARNING: could not restore working directory $startDir.${NC}" >&2
 }
 

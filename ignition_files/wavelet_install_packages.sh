@@ -74,235 +74,153 @@ set_ethernet_mtu(){
 	done
 }
 
+prepare_host(){
+	# Shared first-boot preparation$1 = wavelet tarball name, $2 = wavelet_keys csv.
+	# Set timezone correctly for locale
+	echo "Setting timezone to appropriate locale."
+	echo "Please ensure other devices (switch, AP, network video sources) are correctly set to either use NTP for the server."
+	timeZone="${TIME_ZONE:-America/New_York}"
+	timedatectl set-timezone "$timeZone"
+	# Generate remaining files from wavelet_keys.csv - note wavelet_keys differs in content if server bootstrap or client.
+	echo "Processing inline file generation.."
+	if ! generate_files "$2"; then
+		echo "ERROR: generate_files failed!"
+		return 1
+	fi
+	# Systemd early unit to set plymouth theme next boot
+	# This is failable so it won't generate error messages and is guaranteed to only try once.
+	cat > "/etc/systemd/system/set-plymouth-theme.service" <<-EOF
+		[Unit]
+		Description=Set Plymouth Boot Theme
+		Before=plymouth-start.service
+		DefaultDependencies=no
+		Conflicts=shutdown.target
+		After=local-fs.target
+
+		[Service]
+		Type=oneshot
+		ExecStart=-/usr/bin/plymouth-set-default-theme -R tribar
+		RemainAfterExit=yes
+		ExecStartPost=/bin/systemctl disable set-plymouth-theme.service
+
+		[Install]
+		WantedBy=sysinit.target
+	EOF
+	systemctl daemon-reload
+	systemctl enable set-plymouth-theme.service
+	# Defines the git tarball we use to populate /usr/local/bin with our modules
+	# Extract wavelet files from the included tar
+	echo "Extracting wavelet packages.."
+	if ! install_packages "$1"; then
+		echo "ERROR: install_packages failed!"
+		return 1
+	fi
+	if ! chown -R wavelet:wavelet /var/home/wavelet; then
+		echo "ERROR: chown of /var/home/wavelet failed!"
+		return 1
+	fi
+	return 0
+}
+
+stage_full_iso_media(){
+	# FULL_ISO_MODE=1 (wavelet.conf, full ISO builds only).
+    # All provisioning data lives on the install USB's "wavelet-offline" partition
+    # Stages the media and hands off to downstream modules.
+	local FULL_ISO_MEDIA="$1"
+	if [[ ! -e "/dev/disk/by-label/wavelet-offline" ]]; then
+		echo "	ERROR: FULL_ISO_MODE set but no wavelet-offline partition found!"
+		return 1
+	fi
+	mkdir -p "$FULL_ISO_MEDIA"
+	if ! mount -o ro /dev/disk/by-label/wavelet-offline "$FULL_ISO_MEDIA"; then
+		echo "	ERROR: mount of wavelet-offline partition failed!"
+		return 1
+	fi
+	echo "	Mounted $FULL_ISO_MEDIA; contents:"
+	ls -laR "$FULL_ISO_MEDIA"
+	if [[ -f "$FULL_ISO_MEDIA/wavelet_files.tar.gz" ]]; then
+		echo "	Copying wavelet tarball from install media.."
+		if ! cp -f "$FULL_ISO_MEDIA/wavelet_files.tar.gz" "/var/$packageTarball"; then
+			echo "	ERROR: failed to copy wavelet tarball to /var/$packageTarball!"
+			umount "$FULL_ISO_MEDIA"
+			return 1
+		fi
+	else
+		echo "	ERROR: $FULL_ISO_MEDIA/wavelet_files.tar.gz not found on install media!"
+		umount "$FULL_ISO_MEDIA"
+		return 1
+	fi
+	# AppImage + RPMs: copied to the paths the tarball/containerfiles expect.
+	if [[ -f "$FULL_ISO_MEDIA/UltraGrid.AppImage" ]]; then
+		echo "	Copying UltraGrid AppImage from install media.."
+		cp "$FULL_ISO_MEDIA/UltraGrid.AppImage" "/usr/local/bin/UltraGrid.AppImage"
+		chmod 0755 "/usr/local/bin/UltraGrid.AppImage"
+	else
+		echo "	WARNING: UltraGrid.AppImage not found on install media, skipping."
+	fi
+	if ls "$FULL_ISO_MEDIA"/rpms/*.rpm >/dev/null 2>&1; then
+		mkdir -p "/var/home/wavelet/containerfiles/rpms"
+		cp "$FULL_ISO_MEDIA"/rpms/*.rpm "/var/home/wavelet/containerfiles/rpms/" || true
+		echo "	Copied RPMs from install media:"
+		ls -l "/var/home/wavelet/containerfiles/rpms/"
+	else
+		echo "	WARNING: no RPMs found on install media (rpms/ dir)."
+	fi
+	local archive name retry
+	for archive in "$FULL_ISO_MEDIA"/images/*.oci.tar; do
+		[[ -f "$archive" ]] || continue
+		name="$(basename "$archive" .oci.tar)"
+		echo "	Loading $name from install media.."
+		retry=1
+		while (( retry <= 3 )); do
+			if podman load -i "$archive"; then
+				echo "	Successfully loaded $name (attempt $retry)."
+				break
+			fi
+			echo "	podman load attempt $retry failed for $name, retrying.."
+			sleep 5
+			retry=$((retry + 1))
+		done
+		if (( retry > 3 )); then
+			echo "	ERROR: failed to load $name after 3 attempts!"
+			umount "$FULL_ISO_MEDIA"
+			return 1
+		fi
+	done
+	echo "	Images loaded into local store:"
+	podman images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/' || echo "	WARNING: no localhost/ images present after load!"
+	echo "	NOTE: leaving $FULL_ISO_MEDIA mounted so pull_registry_images can fall back to it."
+	return 0
+}
+
 full_iso_install(){
-	# FULL_ISO_MODE=1 (wavelet.conf, full ISO builds only).  All provisioning
-	# data lives on the install USB's "wavelet-offline" partition (appended
-	# by build_full_iso.sh).  Mirrors the normal bootstrap flow exactly, but
-	# every network source is replaced by the mounted media:
 	logfile="/var/home/wavelet/logs/offline_install.log"
 	(
 		echo "Running with args: $1, $2"
 		mkdir -p /var/log/wavelet
 		echo "===== full_iso_install START $(date -Is) host=$(hostname) DEVELOPER_MODE=${DEVELOPER_MODE:-unset} USE_BOOTC=${USE_BOOTC:-unset} ====="
 		local FULL_ISO_MEDIA="/mnt/wavelet-offline"
-		if [[ ! -e "/dev/disk/by-label/wavelet-offline" ]]; then
-			echo "	ERROR: FULL_ISO_MODE set but no wavelet-offline partition found!"
+		if ! stage_full_iso_media "$FULL_ISO_MEDIA"; then
 			return 1
 		fi
-		mkdir -p "$FULL_ISO_MEDIA"
-		if ! mount -o ro /dev/disk/by-label/wavelet-offline "$FULL_ISO_MEDIA"; then
-			echo "	ERROR: mount of wavelet-offline partition failed!"
-			return 1
-		fi
-		echo "	Mounted $FULL_ISO_MEDIA; contents:"
-		ls -laR "$FULL_ISO_MEDIA"
-		if [[ -f "$FULL_ISO_MEDIA/wavelet_files.tar.gz" ]]; then
-			echo "	Copying wavelet tarball from install media.."
-			if ! cp -f "$FULL_ISO_MEDIA/wavelet_files.tar.gz" "/var/$packageTarball"; then
-				echo "	ERROR: failed to copy wavelet tarball to /var/$packageTarball!"
-				umount "$FULL_ISO_MEDIA"
-				return 1
-			fi
-		else
-			echo "	ERROR: $FULL_ISO_MEDIA/wavelet_files.tar.gz not found on install media!"
-			umount "$FULL_ISO_MEDIA"
-			return 1
-		fi
-		# AppImage + RPMs: copied to the paths the tarball/containerfiles expect.
-		if [[ -f "$FULL_ISO_MEDIA/UltraGrid.AppImage" ]]; then
-			echo "	Copying UltraGrid AppImage from install media.."
-			cp "$FULL_ISO_MEDIA/UltraGrid.AppImage" "/usr/local/bin/UltraGrid.AppImage"
-			chmod 0755 "/usr/local/bin/UltraGrid.AppImage"
-		else
-			echo "	WARNING: UltraGrid.AppImage not found on install media, skipping."
-		fi
-		if ls "$FULL_ISO_MEDIA"/rpms/*.rpm >/dev/null 2>&1; then
-			mkdir -p "/var/home/wavelet/containerfiles/rpms"
-			cp "$FULL_ISO_MEDIA"/rpms/*.rpm "/var/home/wavelet/containerfiles/rpms/" || true
-			echo "	Copied RPMs from install media:"
-			ls -l "/var/home/wavelet/containerfiles/rpms/"
-		else
-			echo "	WARNING: no RPMs found on install media (rpms/ dir)."
-		fi
-		local archive name
-		for archive in "$FULL_ISO_MEDIA"/images/*.oci.tar; do
-			[[ -f "$archive" ]] || continue
-			name="$(basename "$archive" .oci.tar)"
-			echo "	Loading $name from install media.."
-			local retry=1
-			while (( retry <= 3 )); do
-				if podman load -i "$archive"; then
-					echo "	Successfully loaded $name (attempt $retry)."
-					break
-				fi
-				echo "	podman load attempt $retry failed for $name, retrying.."
-				sleep 5
-				retry=$((retry + 1))
-			done
-			if (( retry > 3 )); then
-				echo "	ERROR: failed to load $name after 3 attempts!"
-				umount "$FULL_ISO_MEDIA"
-				return 1
-			fi
-		done
-		echo "	Images loaded into local store:"
-		podman images --format '{{.Repository}}:{{.Tag}}' | grep '^localhost/' || echo "	WARNING: no localhost/ images present after load!"
-		umount "$FULL_ISO_MEDIA" && echo "	Unmounted $FULL_ISO_MEDIA." || echo "	ERROR: umount of $FULL_ISO_MEDIA failed (continuing)."
-		echo "	Offline data installed; install USB may be removed now."
 		FULL_ISO_ACTIVE=1
-
-		# From here on, the flow is the NORMAL bootstrap in order, just with
-		# every source being local.  See branch points in the functions above.
-		echo "	Extracting wavelet packages.."
-		if ! install_packages "$1"; then
-			echo "	ERROR: install_packages failed!"
+		echo "	Offline media staged; install USB may be removed now."
+		if ! prepare_host "$1" "$2"; then
+			echo "	ERROR: prepare_host failed!"
 			return 1
 		fi
-		if ! chown -R wavelet:wavelet /var/home/wavelet; then
-			echo "	ERROR: chown of /var/home/wavelet failed!"
+		if ! provision_server; then
+			echo "	ERROR: provision_server failed!"
 			return 1
 		fi
-		echo "	Package extraction complete."
-
-		# Process wavelet_keys.csv to create directories/files the tarball copy
-		# below relies on (e.g. /var/home/wavelet/http/ignition).  In the normal
-		# flow this runs in Main; full ISO returns before reaching that line.
-		if ! generate_files "$2"; then
-			echo "	ERROR: generate_files failed!"
-			return 1
-		fi
-		echo "	generate_files complete."
-		# Set timezone correctly for locale (mirrors Main).
-		echo "	Setting timezone to appropriate locale."
-		timeZone="${TIME_ZONE:-America/New_York}"
-		timedatectl set-timezone "$timeZone"
-		cd "/root" || return; rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
-		cd "/var/home/wavelet-root" || return; rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
-		hostnamectl set-hostname "$SVR_HOSTNAME" --pretty
-		# Registry: local-only; pull_registry_images() branches on FULL_ISO_ACTIVE
-		# to push the media-loaded localhost images instead of pulling remotely.
-		if ! check_registry; then
-			echo "	ERROR: check_registry failed!"
-			return 1
-		fi
-		echo "	check_registry complete (oci_registry=$oci_registry externalReg=${externalReg:-unset})."
-		if ! setup_registry_quadlet; then
-			echo "	ERROR: setup_registry_quadlet failed!"
-			return 1
-		fi
-		echo "	setup_registry_quadlet complete."
-		if ! pull_registry_images; then
-			echo "	ERROR: pull_registry_images failed!"
-			return 1
-		fi
-		echo "	pull_registry_images complete."
-		# FULL_ISO: the overlay is already loaded into local storage from the
-		# install media (see loop above) and pushed to the local registry by
-		# pull_registry_images.  Skip the shared pull_overlay() network fetch
-		# (which targets svr.$DOMAIN on HTTPS:443) and verify the local image
-		# is present instead.
-		if ! podman image exists "localhost/coreos_overlay_client${OVERLAY_SUFFIX}:latest"; then
-			echo "	ERROR: coreos_overlay_client${OVERLAY_SUFFIX} not found in local storage!"
-			return 1
-		fi
-		echo "	Overlay image present in local storage."
-		if podman tag "localhost/coreos_overlay_client${OVERLAY_SUFFIX}:latest" "$hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}"; then
-			echo "	Tagged overlay client image as $hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}."
-		else
-			echo "	ERROR: podman tag of coreos_overlay_client${OVERLAY_SUFFIX} failed!"
-			return 1
-		fi
-		if podman push "$hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}" "$hostNameSys:5000/coreos_overlay_client${OVERLAY_SUFFIX}"; then
-			echo "	Pushed $hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX} to local registry."
-		else
-			echo "	ERROR: podman push of coreos_overlay_client${OVERLAY_SUFFIX} failed!"
-			return 1
-		fi
-		# Nameserver karg cleanup (bootc-era: rpm-ostree kargs unavailable)
-		if [[ "${USE_BOOTC:-0}" != "1" ]] && rpm-ostree kargs | grep -q 'nameserver'; then
-			echo "	Removing nameserver karg.."
-			rpm-ostree kargs --delete nameserver
-		else
-			echo "	No nameserver karg present (or bootc), skipping karg cleanup."
-		fi
-		if ! rpm_overlay_install_server; then
-			echo "	ERROR: rpm_overlay_install_server failed!"
-			return 1
-		fi
-		echo "	rpm_overlay_install_server complete."
-
-		# Make etcd datadir and copy nonsecure yaml to conf file, and update with server IP address.
-		mkdir -p "/var/lib/etcd-data"
-		# Generate and enable systemd units
-		# Therefore, they will start on next boot, run, and disable themselves
-		cat > "/etc/systemd/system/wavelet_install_services.service" <<-EOF
-			[Unit]
-			Description=Install Server additional services
-			After=multi-user.target
-
-			[Service]
-			Type=oneshot
-			ExecStart=/usr/bin/bash -c '/usr/local/bin/wavelet_install_services.sh'
-			ExecStartPost=systemctl disable wavelet_install_services.service
-
-			[Install]
-			WantedBy=multi-user.target
-		EOF
-		echo "	Generated wavelet_install_services.service systemd unit."
-
-		if systemctl enable wavelet_install_services.service; then
-			echo "	Enabled wavelet_install_services.service."
-		else
-			echo "	ERROR: failed to enable wavelet_install_services.service!"
-			return 1
-		fi
-
-		# Tarball copy to webserver + sha512 (mirrors the tail of event_server).
-		local waveletFiles_sha512
-		if ! cp "/var/wavelet_files.tar.gz" "/var/home/wavelet/http/ignition/wavelet_files.tar.gz"; then
-			echo "	ERROR: failed to copy $packageTarball to webserver directory!"
-			return 1
-		fi
-		if ! cp "/usr/local/bin/wavelet_install_packages.sh" "/var/home/wavelet/http/ignition/"; then
-			echo "	ERROR: failed to copy wavelet_install_packages.sh to webserver directory!"
-			return 1
-		fi
-		waveletFiles_sha512="$(sha512sum <"/var/home/wavelet/http/ignition/wavelet_files.tar.gz" | cut -d ' ' -f 1)"
-		echo "	wavelet_files.tar.gz sha512: $waveletFiles_sha512"
-		if ! echo "$waveletFiles_sha512" > "/var/secrets/waveletFiles_sha512.txt"; then
-			echo "	ERROR: failed to write /var/secrets/waveletFiles_sha512.txt!"
-			return 1
-		fi
-		chown -R root:wavelet-root "/var/secrets"
-		chmod 0750 "/var/secrets"; chmod 0640 /var/secrets/*
-		if set_ethernet_mtu; then
-			echo "	set_ethernet_mtu complete."
-		else
-			echo "	WARNING: set_ethernet_mtu returned non-zero."
-		fi
-		# Systemd early unit to set plymouth theme next boot (mirrors Main).
-		cat > "/etc/systemd/system/set-plymouth-theme.service" <<-EOF
-			[Unit]
-			Description=Set Plymouth Boot Theme
-			Before=plymouth-start.service
-			DefaultDependencies=no
-			Conflicts=shutdown.target
-			After=local-fs.target
-
-			[Service]
-			Type=oneshot
-			ExecStart=-/usr/bin/plymouth-set-default-theme -R tribar
-			RemainAfterExit=yes
-			ExecStartPost=/bin/systemctl disable set-plymouth-theme.service
-
-			[Install]
-			WantedBy=sysinit.target
-		EOF
-		systemctl daemon-reload
-		systemctl enable set-plymouth-theme.service
 		return 0
-	) 2>&1 >> "$logfile"
-	local rc=${PIPESTATUS[0]}
+	) >> "$logfile" 2>&1
+	local rc=$?
+	# Safety net: pull_registry_images unmounts the media on the happy path;
+	# make sure an earlier failure doesn't leave it mounted.
+	if mountpoint -q /mnt/wavelet-offline 2>/dev/null; then
+		umount /mnt/wavelet-offline || true
+	fi
 	if (( rc != 0 )); then
 		echo "===== full_iso_install FAILED (rc=$rc) $(date -Is) — see $logfile =====" | tee -a "$logfile"
 	else
@@ -311,15 +229,45 @@ full_iso_install(){
 	return "$rc"
 }
 
-event_server(){
-	# generate proper RC files for root/wavelet-root which gives us aliases and powerline
-	cd "/root" || return; rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
-	cd "/var/home/wavelet-root" || return; rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
+install_overlay_image(){
+	# Ensure the client overlay image is in local storage.
+	local image="coreos_overlay_client${OVERLAY_SUFFIX}"
+	local ref
+	if [[ "${FULL_ISO_ACTIVE:-0}" == "1" ]]; then
+		if ! podman image exists "localhost/${image}:latest"; then
+			echo "	ERROR: ${image} not found in local storage!"
+			return 1
+		fi
+		echo "	Overlay image present in local storage."
+		OVERLAY_SRC_REF="localhost/${image}:latest"
+	else
+		pull_overlay "$image" || return 1
+		# The pulled ref depends on which pull_overlay attempt succeeded; pick
+		# whichever local ref actually exists.
+		OVERLAY_SRC_REF="${image}:latest"
+		for ref in "${image}:latest" "${oci_registry}/${image}:latest" "${DEPLOYMENT_REGISTRY:-${REGISTRY}}:5000/${image}:latest"; do
+			if podman image exists "$ref"; then
+				OVERLAY_SRC_REF="$ref"
+				break
+			fi
+		done
+	fi
+	return 0
+}
+
+provision_server(){
+	# Unified server bootstrap
+	cd "/root" || return 1
+	rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
+	cd "/var/home/wavelet-root" || return 1
+	rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
 	# Server can only be x86.
 	# I haven't had access to another platform with video hardware support + enough number crunching power to do the task.
-	# Get, or generate RPM overlay
 	# Set my pretty hostname
-	hostnamectl set-hostname "$SVR_HOSTNAME" --pretty
+	if ! hostnamectl set-hostname "$SVR_HOSTNAME" --pretty; then
+		echo "	ERROR: failed to set hostname!"
+		return 1
+	fi
 
 	# Make etcd datadir and copy nonsecure yaml to conf file, and update with server IP address.
 	mkdir -p "/var/lib/etcd-data"
@@ -338,39 +286,95 @@ event_server(){
 		[Install]
 		WantedBy=multi-user.target
 	EOF
-		echo -e "Generating systemd unit for security layer.."
+	echo "	Generated wavelet_install_services.service systemd unit."
+
 	# RPM Ostree and container infra setup
 	# We will check for an external registry first, and build local images only if it does not exist.
 	echo "OCI Container image setup"
 	# First we check and generate our registry value
-	check_registry
-	setup_registry_quadlet
-	pull_registry_images
-	# Pull these images in serial as they are heavy
-	pull_overlay "coreos_overlay_client${OVERLAY_SUFFIX}"
-	podman tag "coreos_overlay_client${OVERLAY_SUFFIX}:latest" "$hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}"
-	podman push "$hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}" "$hostNameSys:5000/coreos_overlay_client${OVERLAY_SUFFIX}"
+	if ! check_registry; then
+		echo "	ERROR: check_registry failed!"
+		return 1
+	fi
+	echo "	check_registry complete (oci_registry=$oci_registry externalReg=${externalReg:-unset})."
+	if ! setup_registry_quadlet; then
+		echo "	ERROR: setup_registry_quadlet failed!"
+		return 1
+	fi
+	echo "	setup_registry_quadlet complete."
+	if ! pull_registry_images; then
+		echo "	ERROR: pull_registry_images failed!"
+		return 1
+	fi
+	echo "	pull_registry_images complete."
+	# Pull these images in serial as they are heavy (FULL ISO: verify local copy)
+	if ! install_overlay_image; then
+		echo "	ERROR: overlay image installation failed!"
+		return 1
+	fi
+	if ! podman tag "$OVERLAY_SRC_REF" "$hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}"; then
+		echo "	ERROR: podman tag of coreos_overlay_client${OVERLAY_SUFFIX} failed!"
+		return 1
+	fi
+	if ! podman push "$hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX}" "$hostNameSys:5000/coreos_overlay_client${OVERLAY_SUFFIX}"; then
+		echo "	ERROR: podman push of coreos_overlay_client${OVERLAY_SUFFIX} failed!"
+		return 1
+	fi
+	echo "	Pushed $hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX} to local registry."
 	# Remove nameserver karg if it exists
 	# bootc-era: rpm-ostree kargs is unavailable on bootc systems
 	if [[ "${USE_BOOTC:-0}" != "1" ]] && rpm-ostree kargs | grep -q 'nameserver'; then
-	  rpm-ostree kargs --delete nameserver
+		echo "	Removing nameserver karg.."
+		rpm-ostree kargs --delete nameserver
+	else
+		echo "	No nameserver karg present (or bootc), skipping karg cleanup."
 	fi
-	rpm_overlay_install_server
-	# wavelet_pxe_install.service will complete the root portion of the server spinup
-	systemctl enable wavelet_install_services.service
-	local waveletFiles_sha512
-	# Perform some other server-specific tasks:
+	if ! rpm_overlay_install_server; then
+		echo "	ERROR: rpm_overlay_install_server failed!"
+		return 1
+	fi
+	echo "	rpm_overlay_install_server complete."
+
+	# wavelet_install_services.service will complete the root portion of the server spinup
+	if ! systemctl enable wavelet_install_services.service; then
+		echo "	ERROR: failed to enable wavelet_install_services.service!"
+		return 1
+	fi
+
 	# Copy wavelet_files to the webserver and generate the expected sha512 hash value.
 	# Determine tarball filename from git branch
 	# Destination is always wavelet_files.tar.gz
-	cp "/var/wavelet_files.tar.gz" "/var/home/wavelet/http/ignition/wavelet_files.tar.gz"
-	cp "/usr/local/bin/wavelet_install_packages.sh" "/var/home/wavelet/http/ignition/"
+	local waveletFiles_sha512
+	if ! cp "/var/wavelet_files.tar.gz" "/var/home/wavelet/http/ignition/wavelet_files.tar.gz"; then
+		echo "	ERROR: failed to copy $packageTarball to webserver directory!"
+		return 1
+	fi
+	if ! cp "/usr/local/bin/wavelet_install_packages.sh" "/var/home/wavelet/http/ignition/"; then
+		echo "	ERROR: failed to copy wavelet_install_packages.sh to webserver directory!"
+		return 1
+	fi
 	waveletFiles_sha512="$(sha512sum <"/var/home/wavelet/http/ignition/wavelet_files.tar.gz" | cut -d ' ' -f 1)"
-	echo "$waveletFiles_sha512" > "/var/secrets/waveletFiles_sha512.txt"
+	echo "	wavelet_files.tar.gz sha512: $waveletFiles_sha512"
+	if ! echo "$waveletFiles_sha512" > "/var/secrets/waveletFiles_sha512.txt"; then
+		echo "	ERROR: failed to write /var/secrets/waveletFiles_sha512.txt!"
+		return 1
+	fi
 	# Ensure only root and wavelet-root can read the secrets dir
 	chown -R root:wavelet-root "/var/secrets"
 	chmod 0750 "/var/secrets"; chmod 0640 /var/secrets/*
-	set_ethernet_mtu
+	if set_ethernet_mtu; then
+		echo "	set_ethernet_mtu complete."
+	else
+		echo "	WARNING: set_ethernet_mtu returned non-zero."
+	fi
+	return 0
+}
+
+event_server(){
+	if ! provision_server; then
+		echo "ERROR: server provisioning failed!"
+		exit 1
+	fi
 #	# ── DIAGNOSTICS: final state check before reboot ──
 #	echo "=== PRE-REBOOT DIAGNOSTIC: rpm-ostree status ==="
 #	rpm-ostree status --json 2>&1
@@ -386,6 +390,15 @@ event_server(){
 
 setup_registry_quadlet(){
 	# This sets up our local wavelet server registry
+	# Fully qualify the image reference: a bare "Image=registry" resolves via
+	# unqualified-search-registries to docker.io, which cannot work offline
+	# (FULL ISO) and is wasteful when the image is already in local storage.
+	local registryImage="registry:latest"
+	if [[ "${FULL_ISO_ACTIVE:-0}" == "1" || "$externalReg" == "0" ]]; then
+		registryImage="localhost/registry:latest"
+	elif [[ "$externalReg" == "1" ]]; then
+		registryImage="${oci_registry}/registry:latest"
+	fi
 	cat > "/etc/containers/systemd/registry.container" <<-EOF
 		[Unit]
         Description=Wavelet container registry
@@ -394,7 +407,7 @@ setup_registry_quadlet(){
 
 		[Container]
 		ContainerName=registry
-		Image=registry
+		Image=$registryImage
 		AutoUpdate=local
 		Network=host
 		Environment=REGISTRY_LOG_LEVEL=info
@@ -409,12 +422,24 @@ setup_registry_quadlet(){
 	EOF
 	mkdir -p "/var/containers/registry"
 	systemctl daemon-reload && systemctl start registry.service
-	sleep 5
-	if curl -s "http://$SVR_HOSTNAME:5000/v2"; then
+	# Give the registry a moment to come up, then verify with a short retry loop
+	# instead of a single fixed sleep.
+	local attempt=1
+	local registry_ok=0
+	while (( attempt <= 6 )); do
+		sleep 5
+		if curl -sf "http://$SVR_HOSTNAME:5000/v2"; then
+			registry_ok=1
+			break
+		fi
+		echo "Registry not answering yet (attempt $attempt/6), retrying.."
+	done
+	if (( registry_ok == 1 )); then
 		echo "Registry running, continuing.."
 	else
-		echo "Registry down!  Cannot continue!"
-		exit 1
+		echo "ERROR: Registry down!  Cannot continue!"
+		systemctl status registry.service --no-pager || true
+		return 1
 	fi
 }
 
@@ -425,6 +450,12 @@ check_registry(){
 	# FULL_ISO install: media images are already podman-loaded locally by full_iso_mode()
 	if [[ "${FULL_ISO_ACTIVE:-0}" == "1" ]]; then
 		echo "	FULL_ISO install: images loaded from install media, local-only registry."
+		# setup_registry_quadlet will reference localhost/registry:latest; fail
+		# here with a clear message rather than letting the quadlet fail opaque.
+		if ! podman image exists "localhost/registry:latest"; then
+			echo "	ERROR: registry image (localhost/registry:latest) not in local storage!"
+			return 1
+		fi
 		oci_registry="svr.$DOMAIN"
 		externalReg=0
 		return 0
@@ -433,7 +464,12 @@ check_registry(){
 		echo "	Registry IP not set in config file, this is a local-only deployment."
 		oci_registry="svr.$DOMAIN"
 		externalReg=0
-		podman pull "docker.io/library/registry"
+		if ! podman pull "docker.io/library/registry"; then
+			echo "	ERROR: failed to pull registry image from docker.io!"
+			return 1
+		fi
+		# setup_registry_quadlet references localhost/registry:latest
+		podman tag "docker.io/library/registry:latest" "localhost/registry:latest" 2>/dev/null || true
 		echo "Registry IP and server IP match, generating OCI images locally, oci_registry set to: $oci_registry"
 		echo "Container images will be pulled from internet."
 		count=0
@@ -464,13 +500,56 @@ check_registry(){
 	fi
 }
 
+sync_registry_image(){
+	# Ensure one image is present locally under a localhost/ name and pushed to local registry.
+	local source="$1"
+	local timeout=180
+	local max_retries=2
+	local retry shortSource
+	# Normalize to the short image name regardless of how the source is spelled
+	# (FULL: "etcd" or "localhost/etcd"; LAN: "lan.example/etcd:latest"; internet:
+	# "quay.io/coreos/etcd:v3.7.2").
+	shortSource="${source##*/}"
+	shortSource="${shortSource%%:*}"
+	if podman image exists "localhost/$shortSource"; then
+		echo "	localhost/$shortSource already exists locally, continuing.."
+	else
+		echo "Starting pull for $source"
+		retry=1
+		while (( retry <= max_retries )); do
+			if timeout $timeout podman pull "$source"; then
+				break
+			fi
+			echo "Pull attempt $retry failed for $source. Retrying in 5 seconds..."
+			sleep 5
+			retry=$((retry + 1))
+		done
+		if (( retry > max_retries )); then
+			echo "ERROR: Failed to pull $source after $max_retries attempts"
+			return 1
+		fi
+	fi
+	echo "Pushing container $source to $hostNameSys:5000/$shortSource"
+	retry=1
+	while (( retry <= max_retries )); do
+		if timeout $timeout podman push "$source" "$hostNameSys:5000/$shortSource"; then
+			break
+		fi
+		echo "Push attempt $retry failed for $hostNameSys:5000/$shortSource. Retrying in 5 seconds..."
+		sleep 5
+		retry=$((retry + 1))
+	done
+	if (( retry > max_retries )); then
+		echo "ERROR: Failed to push $source after $max_retries attempts"
+		return 1
+	fi
+	return 0
+}
+
 pull_registry_images() {
 	# Sets vars for appropriate container sources, push to the server registry once present.
 	local sourceList=()
 	local max_parallel=4
-	local counter=0
-	local timeout=180
-	local max_retries=2
 	if [[ "${FULL_ISO_ACTIVE:-0}" == "1" ]]; then
 		echo "FULL_ISO install: pushing media-loaded images into local registry.."
 	    sourceList+=("etcd")
@@ -489,8 +568,13 @@ pull_registry_images() {
 	    sourceList+=("isc-kea")
 	    sourceList+=("radiusd")
 	    sourceList+=("php-fpm-redis")
+	    # full_iso_install deliberately leaves the media mounted so this
+	    # fallback works if an image failed the earlier load pass.
 	    local media="/mnt/wavelet-offline"
-	    [[ -d "$media" ]] && mountpoint -q "$media" || media=""
+	    local container
+	    if ! mountpoint -q "$media" 2>/dev/null; then
+	    	media=""
+	    fi
 	    local loadedList=()
 	    for container in "${sourceList[@]}";do
 			if podman image exists "localhost/$container"; then
@@ -503,16 +587,18 @@ pull_registry_images() {
 					if podman load -i "$media/images/$container.oci.tar"; then
 						echo "	Successfully loaded $container from media."
 						loadedList+=("localhost/$container")
-					else
-						# We may need to retag certain containers
-						if [[ "$container" == *"etcd"* ]]; then
-							# etcd container tagging is particularly stubborn
-							podman load -i "$media/images/$container.oci.tar"
-							podman tag quay.io/coreos/etcd:v3.7.2 etcd:latest
+					elif [[ "$container" == *"etcd"* ]]; then
+						# etcd container tagging is particularly stubborn
+						echo "	Load failed; attempting etcd retag fallback.."
+						if podman load -i "$media/images/$container.oci.tar" && podman tag quay.io/coreos/etcd:v3.7.2 localhost/etcd:latest && podman image exists "localhost/etcd:latest"; then
+							loadedList+=("localhost/etcd")
 						else
-							echo "	ERROR: failed to load $container from media, skipping."
+							echo "	ERROR: etcd retag fallback failed for $container, skipping."
 							return 1
 						fi
+					else
+						echo "	ERROR: failed to load $container from media, skipping."
+						return 1
 					fi
 				else
 					echo "	WARNING: no media match for $container, skipping."
@@ -529,7 +615,6 @@ pull_registry_images() {
 	elif [[ "$externalReg" == "0" ]]; then
 		echo "Pulling container images from internet sources.."
 		# note some of these still have specific tags that don't work with :latest or no tag spec
-		local tls=""
 		sourceList+=("quay.io/coreos/etcd:v3.7.2")
 		sourceList+=("quay.io/coreos/coreos-installer:release")
 		sourceList+=("registry.fedoraproject.org/fedora:latest")
@@ -541,7 +626,6 @@ pull_registry_images() {
 		sourceList+=("registry.fedoraproject.org/fedora:45")
 	else
 		echo "An external registry is configured! Pulling sources from: $oci_registry"
-		local tls=""
 		sourceList+=("${oci_registry}/etcd:latest")
 		sourceList+=("${oci_registry}/coreos-installer:latest")
 		sourceList+=("${oci_registry}/fedora:latest")
@@ -556,49 +640,38 @@ pull_registry_images() {
 		sourceList+=("${oci_registry}/radiusd")
 	fi
 
+	# Run up to max_parallel pulls/pushes at a time and propagate failures:
+	# bare "wait" only ever returns 0, so backgrounded failures were silently
+	# swallowed before.  Track PIDs and check each one.
+	local -a pids=()
+	local source pid failed=0
 	for source in "${sourceList[@]}"; do
-		(
-			# Perform pulls, in some modes the images will already exist and skip through.
-			if podman image exists "localhost/$container"; then
-				echo "	$container already exists in localhost, continuing.."
-			else
-				echo "Starting pull for $source"
-				local retry=1
-				while (( retry <= max_retries )); do
-					if timeout $timeout podman pull "$source"; then
-						break
-					fi
-					echo "Pull attempt $retry failed for $source. Retrying in 5 seconds..."
-					sleep 5
-					retry=$((retry + 1))
-				done
-				if (( retry > max_retries )); then
-					echo "ERROR: Failed to pull $source after $max_retries attempts"
-					exit 1
+		sync_registry_image "$source" &
+		pids+=($!)
+		if (( ${#pids[@]} >= max_parallel )); then
+			for pid in "${pids[@]}"; do
+				if ! wait "$pid"; then
+					echo "ERROR: background sync failed for a container image (pid $pid)"
+					failed=1
 				fi
-			fi
-			shortSource="${source##*/}"
-			echo "Pushing container $source to $hostNameSys:5000/${shortSource%%:*}"
-			retry=1
-			while (( retry <= max_retries )); do
-				if timeout $timeout podman push "$source" "$hostNameSys:5000/${shortSource%%:*}"; then
-					break
-				fi
-				echo "Push attempt $retry failed for $hostNameSys/${shortSource%%:*}. Retrying in 5 seconds..."
-				sleep 5
-				retry=$((retry + 1))
 			done
-			if (( retry > max_retries )); then
-				echo "ERROR: Failed to push $source after $max_retries attempts"
-				exit 1
-			fi
-		) &
-		counter=$((counter + 1))
-		if (( counter % max_parallel == 0 )); then
-			wait
+			pids=()
 		fi
 	done
-	wait
+	for pid in "${pids[@]}"; do
+		if ! wait "$pid"; then
+			echo "ERROR: background sync failed for a container image (pid $pid)"
+			failed=1
+		fi
+	done
+	# Media is no longer needed once every image is confirmed/pushed.
+	if [[ "${FULL_ISO_ACTIVE:-0}" == "1" ]] && mountpoint -q /mnt/wavelet-offline 2>/dev/null; then
+		umount /mnt/wavelet-offline && echo "	Unmounted /mnt/wavelet-offline." || echo "	WARNING: umount of /mnt/wavelet-offline failed (continuing)."
+	fi
+	if (( failed != 0 )); then
+		return 1
+	fi
+	return 0
 }
 
 build_container_image(){
@@ -1089,7 +1162,7 @@ fi
 if [[ "${DEPLOYMENT_MODE:-0}" == "FULL" ]] && [[ $(hostname) == *"svr"* ]]; then
 	echo "	running offline install path.."
 	if ! full_iso_install "$1" "$2"; then
-		echo "	FULL install failed!  See log above."
+		echo "	FULL install failed!  See /var/home/wavelet/logs/offline_install.log"
 		exit 1
 	fi
 	echo "	FULL install complete."
@@ -1098,46 +1171,12 @@ else
 	echo "	offline install only runs on the server, continuing..."
 fi
 
-# Set timezone correctly for locale
-echo "Setting timezone to appropriate locale."
-echo "Please ensure other devices (switch, AP, network video sources) are correctly set to either use NTP for the server."
-timeZone="${TIME_ZONE:-America/New_York}"
-timedatectl set-timezone "$timeZone"
-
-# Generate remaining files from wavelet_keys.csv - note wavelet_keys differs in content if server bootstrap or client.
-echo "Processing inline file generation.."
-generate_files "$2"
-
 # This is the LAN deployment registry (from config file)
 registry="${DEPLOYMENT_REGISTRY:-${REGISTRY}}"
 
-# Systemd early unit to set plymouth theme next boot
-# This is failable so it won't generate error messages and is guaranteed to only try once.
-cat > "/etc/systemd/system/set-plymouth-theme.service" <<-EOF
-	[Unit]
-	Description=Set Plymouth Boot Theme
-	Before=plymouth-start.service
-	DefaultDependencies=no
-	Conflicts=shutdown.target
-	After=local-fs.target
-
-	[Service]
-	Type=oneshot
-	ExecStart=-/usr/bin/plymouth-set-default-theme -R tribar
-	RemainAfterExit=yes
-	ExecStartPost=/bin/systemctl disable set-plymouth-theme.service
-
-	[Install]
-	WantedBy=sysinit.target
-EOF
-
-systemctl daemon-reload
-systemctl enable set-plymouth-theme.service
-
-# Defines the git tarball we use to populate /usr/local/bin with our modules
-# Extract wavelet files from the included tar
-echo "Extracting wavelet packages.."
-install_packages "$1"
-chown -R wavelet:wavelet /var/home/wavelet
+if ! prepare_host "$1" "$2"; then
+	echo "ERROR: prepare_host failed!"
+	exit 1
+fi
 
 detect_self
