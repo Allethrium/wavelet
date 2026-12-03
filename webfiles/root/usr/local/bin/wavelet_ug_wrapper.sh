@@ -29,12 +29,35 @@ else
 	exit 1
 fi
 
+ug_dedup_filter(){
+	# When a run of identical lines ends, a tally line is emitted:
+	#     <original line> (repeated N more times)
+	# Runs are flushed when the stream ends
+	local prev="" count=0
+	local line
+	while IFS= read -r line; do
+		if [[ "$line" == "$prev" ]]; then
+			(( count++ ))
+			continue
+		fi
+		if (( count > 1 )); then
+			printf '%s (repeated %d more times)\n' "$prev" "$((count - 1))"
+		fi
+		printf '%s\n' "$line"
+		prev=$line
+		count=1
+	done
+	if (( count > 1 )); then
+		printf '%s (repeated %d more times)\n' "$prev" "$((count - 1))"
+	fi
+}
+
 cleanup(){
 	local sig="${1:-EXIT}"
 	trap - EXIT TERM INT USR1
 	echo "Cleanup triggered by $sig - terminating child processes..." >&2
 	/bin/systemd-notify "STOPPING=1"
-	for pid in "$TAIL_PID" "$UG_PID"; do
+	for pid in "$DEDUP_FILTER_PID" "$TAIL_PID" "$UG_PID"; do
 		(( pid > 0 )) && kill -TERM "$pid" 2>/dev/null
 	done
 	# Give UG up to ~1s (TimeoutStopSec is 2s), then force.
@@ -47,6 +70,7 @@ cleanup(){
 		(( pid > 0 )) && kill -KILL "$pid" 2>/dev/null
 	done
 	[[ -f "$UG_LOG_FILE" ]] && rm -f "$UG_LOG_FILE"
+	[[ -n "${ugFifo:-}" ]] && rm -f "$ugFifo"
 }
 
 
@@ -62,11 +86,17 @@ start_ultragrid(){
 	# Note that the UG_ARGUMENTS parsed from the client controller are also different here
 	# Note this is a .5s timeout to start UG, not a 5second timeout.
     timeout=5
+	# UG -> dedup filter -> ugDirect.log.  FIFO keeps $! as UG's PID.
+	ugFifo="/var/home/wavelet/logs/ugDirect.fifo.$$"
+	mkfifo "$ugFifo"
+	ug_dedup_filter < "$ugFifo" > /var/home/wavelet/logs/ugDirect.log 2>&1 &
+	DEDUP_FILTER_PID=$!
+	exec {ugFifoFd}> "$ugFifo"
 	if [[ -n "${ISOLATED_CPU:-}" ]]; then
 		local cpuList="${ISOLATED_CPU//[[:space:]]/}"
-		taskset -c "$cpuList" "$binaryPath" "${UG_ARGUMENTS[@]}" > /var/home/wavelet/logs/ugDirect.log 2>&1 &
+		taskset -c "$cpuList" "$binaryPath" "${UG_ARGUMENTS[@]}" >&"$ugFifoFd" 2>&1 &
 	else
-		"$binaryPath" "${UG_ARGUMENTS[@]}" > /var/home/wavelet/logs/ugDirect.log 2>&1 &
+		"$binaryPath" "${UG_ARGUMENTS[@]}" >&"$ugFifoFd" 2>&1 &
 	fi
 	UG_PID=$!
     if [[ -z "$swaySocket" ]]; then
@@ -512,4 +542,7 @@ done
 
 wait "$UG_PID"
 UG_EXIT_CODE=$?
+# Release the FIFO so the dedup filter sees EOF and flushes its final tally.
+exec {ugFifoFd}>&-
+wait "$DEDUP_FILTER_PID" 2>/dev/null
 echo "UltraGrid exited with code $UG_EXIT_CODE" | systemd-cat -t "UltraGrid"
