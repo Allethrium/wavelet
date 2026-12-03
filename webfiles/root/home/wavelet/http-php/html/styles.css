@@ -841,8 +841,8 @@ body {
     left: 0;
     border: var(--border-standard);
     border-radius: var(--border-radius-standard);
-    padding: 8px;
-    margin: 15px;
+    padding: 10px;
+    margin: 5px;
     color: var(--color-white);
     text-transform: uppercase;
     font-size: var(--font-size-large);
