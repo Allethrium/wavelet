@@ -9,7 +9,6 @@ step1() {
 		exit 1
 	fi
 	echo "Reading etcd provision request.."
-	# Now that we have domain enrollment for the client at this point, perhaps we could perform a lookup against IPA?
 	if [[ "$ETCD_WATCH_VALUE" == *"$(dnsdomainname)"* ]]; then
 		echo "Client request domain name correct, proceeding"
 	else
@@ -18,6 +17,13 @@ step1() {
 	fi
 	if [[ "$ETCD_WATCH_VALUE" == *"svr"* ]]; then
 		echo "Provision request cannot be a server!"
+		exit 1
+	fi
+	requestorHostName="${ETCD_WATCH_VALUE}"
+	echo "Checking for existing client $requestorHostName in LDAP.."
+	if ! ipa host-find "$(hostname -f)" >/dev/null 2>&1; then
+		echo "Client host not found in IPA, exiting."
+		kdestroy
 		exit 1
 	fi
 	# call etcd interaction to generate the host role

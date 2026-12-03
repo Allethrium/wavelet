@@ -17,8 +17,8 @@ detect_self(){
 
 generate_ipaHost(){
 	local factor2; local binVar; local decryptResult; local otp
-	# Kinit as admin so we can make configuration changes
-	cat "/var/secrets/ipaadmpw.secure" | kinit admin
+	# Kinit as admin so we can make configuration changesm note we need sudo here.
+	sudo cat "/var/secrets/ipaadmpw.secure" | kinit admin
 	# Ping so ensure the IP:MAC is in the ARP table
 	ping "$targetMachineIP" -c 1
 	# Get client MAC Address

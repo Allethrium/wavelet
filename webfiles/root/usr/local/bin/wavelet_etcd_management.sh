@@ -533,7 +533,7 @@ client_provision_get_data() {
 	# The PROV role grants prefix read/write on /PROV/, so per-host response keys are writable by
 	# the server and readable by the client.  Each client only reads its own subtree, so a stale
 	# value left over from another provisioning run cannot collide or fire this client early.
-	local provPrefix="/PROV/$(hostname)"
+	local provPrefix; provPrefix="/PROV/$(hostname)"
 	echo "	Client key dump:" >> "/var/home/wavelet/logs/etcdlog.log"
 	dump="$(etcdctl --user PROV:$provPW get "$provPrefix/" --prefix)"
 	echo "$dump">> "/var/home/wavelet/logs/etcdlog.log"
