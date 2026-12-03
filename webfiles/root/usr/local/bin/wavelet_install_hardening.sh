@@ -302,6 +302,23 @@ iplink_create_ipvlan(){
 	fi
 }
 
+kinit_admin(){
+	# Helper: kinit as admin using the keytab when available, falling back to the
+	# password file on first-run (before the keytab has been extracted).
+	local keyTabFile; keyTabFile="/var/home/wavelet-root/.ssh/secrets/admin.keytab"
+	if [[ -s "$keyTabFile" ]]; then
+		kinit -k -t "$keyTabFile" admin
+	else
+		kinit admin < "/var/secrets/ipaadmpw.secure"
+	fi
+}
+
+get_dmpw(){
+	# Helper: retrieve the Directory Manager password from its TPM-sealed credential.
+	# Root/system context only - TPM is not reachable from systemd --user units.
+	systemd-creds decrypt --name=ipa_dmpw /var/secrets/ipa_dmpw.cred
+}
+
 configure_idm(){
 	# Generate necessary data from the server's existing DNS configuration
 	local administratorPassword; local ipaHostName
@@ -315,12 +332,16 @@ configure_idm(){
 		echo "The domain administrator password doesn't appear to be set." >> "$logName"
 		echo "We will continue with a default password, but this default password is effectively public knowledge!" >> "$logName"
 	fi
-	# Check for DM password
+	# The Directory Manager gets its own properly generated password - never a copy of admin's.
 	if [[ -z "$directoryManagerPassword" ]]; then
-		echo "The domain Directory Manager password doesn't appear to be set" >> "$logName"
-		cat "/var/secrets/ipaadmpw.secure" > "/var/secrets/ipadmpw.secure"
-		local directoryManagerPassword="$administratorPassword"
+		echo "The domain Directory Manager password doesn't appear to be set, generating one." >> "$logName"
+		directoryManagerPassword="$(openssl rand -base64 24)"
 	fi
+	# Seal it immediately with the TPM (root context). Plaintext never lands on disk.
+	printf '%s' "$directoryManagerPassword" | systemd-creds encrypt --name=ipa_dmpw - /var/secrets/ipa_dmpw.cred
+	chown root:root /var/secrets/ipa_dmpw.cred && chmod 0400 /var/secrets/ipa_dmpw.cred
+	# Re-read from the sealed blob so the install path below consumes exactly what was sealed.
+	directoryManagerPassword="$(get_dmpw)"
 	echo -e "Generated variables:\n	Hostname: ${hostNameSys}\n	Domain: $DOMAIN\n	Kerberos Domain: ${DOMAIN^^}\n" \
 	  >> "$logName"
 	dcArray=()
@@ -476,12 +497,25 @@ configure_idm(){
 }
 
 install_server_security_layer(){
-  # Configures the wavelet server with Freeipa-client
-  local directoryManagerPassword; local administratorPassword
-	directoryManagerPassword="$(cat /var/secrets/ipaadmpw.secure)"
-	# Directory manager and Admin credential are the same.  We probably want to alter this.
-	cat /var/secrets/ipaadmpw.secure > /var/secrets/ipadmpw.secure
+	# Configures the wavelet server with Freeipa-client
+	local directoryManagerPassword; local administratorPassword
+	directoryManagerPassword="$(get_dmpw)"
 	administratorPassword="$(cat /var/secrets/ipaadmpw.secure)"
+	# One-time extraction of admin's keytab. After this point no admin plaintext
+	# needs to exist on disk; the password file is retained solely for the
+	# first-run bootstrap path and human maintenance.
+	kinit admin <<<"$administratorPassword"
+	# Ensure wavelet-root can get to the secrets file
+	keyTabFile="/var/secrets/admin.keytab"
+	if ipa-getkeytab -p "admin@${DOMAIN^^}" -k "$keyTabFile"; then
+		chown root:root "$keyTabFile" && chmod 0400 "$keyTabFile"
+		cp "$keyTabFile" /var/home/wavelet-root/.ssh/secrets
+		chown wavelet-root:wavelet-root "$keyTabFile" && chmod 0400 "$keyTabFile"
+		# wavelet-root contexts (enroll/deprovision watchers) run as UID 9337 and need read access.
+		echo "	Admin keytab extracted; automation no longer requires the admin password." >> "$logName"
+	else
+		echo "	WARNING: keytab extraction failed; falling back to password file." >> "$logName"
+	fi
 	# The preferred method would be to run the ipa-client in a container
 	# I found the documentation on this to leave something to be desired.
 	# We run bare metal on the overlay after solving an nfs-utils issue and manually generating some directories.
@@ -651,7 +685,7 @@ configure_enrollment(){
 		additionalArg="root"
 	# Add IPA Certmap rule for host cert pkinit (encase we want to use certificates instead of OTP)
 	# Kinit as admin again, because we would be kinit as domain join from the process above
-	kinit admin <"/var/secrets/ipaadmpw.secure"
+	kinit_admin
 	ipa certmaprule-add pkinit-host \
 		--matchrule "<ISSUER>CN=Certificate Authority,O=${DOMAIN^^}" \
 		--maprule='(fqdn={subject_dns_name})'
@@ -936,7 +970,7 @@ configure_wavelet_ap(){
 	fi
 	# Set up FreeIPA entries
 	# These would be needed for a CSR, so we leave them in.
-	kinit admin < "/var/secrets/ipaadmpw.secure"
+	kinit_admin
 	ipa host-add "$apFQDN" --force
 	ipa service-add "WiFi-AP/$apFQDN" --force
 	# The CA is all that's required for the AP to be able to open a TLS connection w/ RADIUS

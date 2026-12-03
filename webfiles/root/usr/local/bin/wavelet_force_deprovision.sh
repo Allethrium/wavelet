@@ -135,7 +135,7 @@ destroy_host_role() {
 
 deleteHostFromDomain() {
 	# Performs a full host deletion from the IPA domain, automatically revoking certificates.
-	kinit admin < "/var/secrets/ipaadmpw.secure"
+	kinit -k -t "/var/home/wavelet-root/.ssh/secrets/admin.keytab" admin
 	ipa host-del "$targetHostName" --updatedns --continue
 }
 

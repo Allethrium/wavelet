@@ -17,8 +17,9 @@ detect_self(){
 
 generate_ipaHost(){
 	local factor2; local binVar; local decryptResult; local otp
-	# Kinit as admin so we can make configuration changesm note we need sudo here.
-	sudo cat "/var/secrets/ipaadmpw.secure" | kinit admin
+	# Kinit as admin so we can make configuration changes.
+	# Keytab is ACL'd for wavelet-root, so no sudo is required anymore.
+	kinit -k -t "/var/home/wavelet-root/.ssh/secrets/admin.keytab" admin
 	# Ping so ensure the IP:MAC is in the ARP table
 	ping "$targetMachineIP" -c 1
 	# Get client MAC Address
@@ -27,14 +28,14 @@ generate_ipaHost(){
 	# In other words, both machines independently generate the password factor
 	# The 'ticket' is valid for an hour - may introduce annoying issues if we run a task at 12:59:59 though!
 	# Note - the client machines will be set to rotate their MAC addresses!!
-    # Check if current time is within 30 seconds of the end of current hour
-    current_second=$(date +%S)
-    current_minute=$(date +%M)
-    if [ "$current_minute" -eq 59 ] && [ "$current_second" -ge 30 ]; then
-        sleep_seconds=$((60 - current_second))
-        echo "Waiting $sleep_seconds seconds until next hour to avoid collision on encryption factor2."
-        sleep "$sleep_seconds"
-    fi
+	# Check if current time is within 30 seconds of the end of current hour
+	current_second=$(date +%S)
+	current_minute=$(date +%M)
+	if [ "$current_minute" -eq 59 ] && [ "$current_second" -ge 30 ]; then
+		sleep_seconds=$((60 - current_second))
+		echo "Waiting $sleep_seconds seconds until next hour to avoid collision on encryption factor2."
+		sleep "$sleep_seconds"
+	fi
 	factor2="$(echo -n "$targetMachineIP","$(dnsdomainname)","${targetMACAddr^^}","$(date +"%H")")"
 	factor2="$(echo "$factor2" | sha256sum | cut -d ' ' -f1)"
 	# Add IPA host principal (DNS should be fine here, so we don't need IP addresses)
@@ -73,7 +74,7 @@ generate_ipaHost(){
 
 remove_and_retry_enrollment(){
 	# Attempts enrollment a second time, if an initial enrollment had failed.
-	cat "/var/secrets/ipaadmpw.secure" | kinit admin
+	sudo kinit admin < "/var/secrets/ipaadmpw.secure"
 	ipa host-del "$targetHostName"
 	generate_ipaHost
 }

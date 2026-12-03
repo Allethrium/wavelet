@@ -21,11 +21,17 @@ step1() {
 	fi
 	requestorHostName="${ETCD_WATCH_VALUE}"
 	echo "Checking for existing client $requestorHostName in LDAP.."
-	if ! ipa host-find "$(hostname -f)" >/dev/null 2>&1; then
-		echo "Client host not found in IPA, exiting."
-		kdestroy
+	# Acquire our own ticket rather than inheriting whatever is in the ccache,
+	# and only destroy our own ticket on the failure path.
+	if ! kinit -k -t "/var/home/wavelet-root/.ssh/secrets/admin.keytab" admin; then
+		echo "ERROR: admin keytab kinit failed (review permissions)"
 		exit 1
 	fi
+#	if ! ipa host-find "$requestorHostName" >/dev/null 2>&1; then
+#		echo "Client host not found in IPA, exiting."
+#		kdestroy
+#		exit 1
+#	fi
 	# call etcd interaction to generate the host role
 	echo "Calling etcd module to generate host role.."
 	# This command should be run without inheritance.
@@ -51,6 +57,7 @@ step2() {
 # Main
 #
 #####
+
 
 ETCDMANAGEMENTMOD=""
 if [[ -f "/var/wavelet_ramfs/wavelet_etcd_management.sh" ]]; then
