@@ -184,25 +184,9 @@ maintenanceTask(){
 }
 
 inputError(){
-	# Design note:
 	# This function is the input error handler.
-	# It starts a timer and generates counts for each error class that is produced.
-	# The assumption is that error generation is "bursty" in nature and multiple errors
-	# will appear in a short space of time.  They must all be noted, but they cannot produce
-	# etcd/notification events for each error because that may occur multiple times per second and create
-	# additional load for the client, resulting in performance issue, glitches and journald/etcd spam.
 	local errorCase="$1"
 	local timer_elapsed stage level
-
-	# Design note:
-	# Classify the error case up front, BEFORE any timer/notification machinery.
-	# Some error classes are EXPECTED / benign for a short window during normal
-	# operation — for example LAVC_DATA, which commonly produces a full GOP worth
-	# of "Invalid data" lines before the first keyframe arrives on an excl_init
-	# switch.  Within LAVC_GRACE_SECONDS such errors are suppressed (they recur
-	# many times per second and must not spam journald/etcd or drive the
-	# escalation timer).  If an error class spams past its grace window, it is
-	# treated as genuine and falls through to the normal escalation logic below.
 	case "$errorCase" in
 		LAVC_DATA)
 			if [[ -z "${errorSince[$1]:-}" ]]; then
@@ -366,21 +350,13 @@ process_fecData(){
 }
 
 # Rotation policy for the wrapper's own log and the raw UltraGrid (ugDirect) log.
-# Both files live under /var/home/wavelet/logs/ and grow without bound on long
-# or heavily-erroring runs, so we rotate them in-place, size-based, with no
-# external logrotate/timer dependency.
 LOG_ROTATE_BYTES=10485760          # 10 MB
 LOG_ROTATE_KEEP=5                  # retain .1 .. .5
-# LAVC "Invalid data" errors are expected while a new stream/keyframe settles in
-# after an excl_init switch.  Only past this window is a sustained LAVC_DATA
-# flood treated as a genuine encoder-side corruption problem.
+# LAVC "Invalid data" errors are expected for a brief moment
 LAVC_GRACE_SECONDS=2
 
 rotate_log_file(){
-	# copytruncate-style rotation for the wrapper's own UltraGrid.log.  Because the
-	# wrapper's fd is redirected (exec >> UltraGrid.log), we cannot simply move the
-	# file away or the running fd keeps writing to the (now-rotated) inode.  We copy
-	# the current contents out to .1 and truncate the original in place.
+	# copytruncate-style rotation for the wrapper's own UltraGrid.log.
 	local f="$1"
 	if [[ -f "$f" ]] && (( "$(stat -c%s "$f")" > LOG_ROTATE_BYTES )); then
 		# Shift retained copies: N -> N+1, dropping the oldest (LOG_ROTATE_KEEP).
@@ -398,12 +374,7 @@ rotate_log_file(){
 }
 
 rotate_ug_log(){
-	# Raw UltraGrid output.  The child binary writes through the ugDirect.log symlink
-	# into our current mktemp file (UG_LOG_FILE), and tail -F follows the same path.
-	# Both reference the same inode, so we copytruncate in place: copy the current
-	# contents out to a persistent ugDirect.log.N, then truncate UG_LOG_FILE.  The
-	# child's already-open fd and the tail follower both keep working across the
-	# truncation with zero interruption to the live pipeline.
+	# Raw UltraGrid output.
 	if [[ -f "$UG_LOG_FILE" ]] && (( "$(stat -c%s "$UG_LOG_FILE")" > LOG_ROTATE_BYTES )); then
 		# Shift retained copies of the raw log.
 		local i=$((LOG_ROTATE_KEEP - 1))
