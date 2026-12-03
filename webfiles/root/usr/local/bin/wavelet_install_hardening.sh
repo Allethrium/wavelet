@@ -507,10 +507,15 @@ install_server_security_layer(){
 	kinit admin <<<"$administratorPassword"
 	# Ensure wavelet-root can get to the secrets file
 	keyTabFile="/var/secrets/admin.keytab"
+	if [[ -z "$DOMAIN "]]; then
+		DOMAIN="$(dnsdomainname)"
+	fi
+	echo "Acquiring keytab for admin${DOMAIN^^}.."
 	if ipa-getkeytab -p "admin@${DOMAIN^^}" -k "$keyTabFile"; then
 		chown root:root "$keyTabFile" && chmod 0400 "$keyTabFile"
-		cp "$keyTabFile" /var/home/wavelet-root/.ssh/secrets
-		chown wavelet-root:wavelet-root "$keyTabFile" && chmod 0400 "$keyTabFile"
+		wrKeyTabFile="/var/home/wavelet-root/.ssh/secrets/admin.keytab"
+		cp "$keyTabFile" "wrKeyTabFile"
+		chown wavelet-root:wavelet-root "$wrKeyTabFile" && chmod 0400 "$wrKeyTabFile"
 		# wavelet-root contexts (enroll/deprovision watchers) run as UID 9337 and need read access.
 		echo "	Admin keytab extracted; automation no longer requires the admin password." >> "$logName"
 	else
