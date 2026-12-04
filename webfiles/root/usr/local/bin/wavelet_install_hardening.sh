@@ -499,26 +499,6 @@ install_server_security_layer(){
 	local directoryManagerPassword; local administratorPassword
 	directoryManagerPassword="$(get_dmpw)"
 	administratorPassword="$(cat /var/secrets/ipaadmpw.secure)"
-	# One-time extraction of admin's keytab. After this point no admin plaintext
-	# needs to exist on disk; the password file is retained solely for the
-	# first-run bootstrap path and human maintenance.
-	kinit admin <<<"$administratorPassword"
-	# Ensure wavelet-root can get to the secrets file
-	keyTabFile="/var/secrets/admin.keytab"
-	if [[ -z "$DOMAIN" ]]; then
-		DOMAIN="$(dnsdomainname)"
-	fi
-	echo "Acquiring keytab for admin@${DOMAIN^^}.."
-	if ipa-getkeytab -p "admin@${DOMAIN^^}" -k "$keyTabFile"; then
-		chown root:root "$keyTabFile" && chmod 0400 "$keyTabFile"
-		wrKeyTabFile="/var/home/wavelet-root/.ssh/secrets/admin.keytab"
-		cp "$keyTabFile" "$wrKeyTabFile"
-		chown wavelet-root:wavelet-root "$wrKeyTabFile" && chmod 0400 "$wrKeyTabFile"
-		# wavelet-root contexts (enroll/deprovision watchers) run as UID 9337 and need read access.
-		echo "	Admin keytab extracted; automation no longer requires the admin password." >> "$logName"
-	else
-		echo "	WARNING: keytab extraction failed; falling back to password file." >> "$logName"
-	fi
 	# The preferred method would be to run the ipa-client in a container
 	# I found the documentation on this to leave something to be desired.
 	# We run bare metal on the overlay after solving an nfs-utils issue and manually generating some directories.
@@ -550,6 +530,24 @@ install_server_security_layer(){
 	# Now tail the file until we find success pattern
 	wait_for_line "Client configuration complete."
 	#podman exec freeipa_server ldapmodify -x -D "cn=admin" -W  -f pwmod.ldif
+	# One-time extraction of admin's keytab
+	kinit admin <<<"$administratorPassword"
+	# Ensure wavelet-root can get to the secrets file
+	keyTabFile="/var/secrets/admin.keytab"
+	if [[ -z "$DOMAIN" ]]; then
+		DOMAIN="$(dnsdomainname)"
+	fi
+	echo "Acquiring keytab for admin@${DOMAIN^^}.."
+	if ipa-getkeytab -p "admin@${DOMAIN^^}" -k "$keyTabFile"; then
+		chown root:root "$keyTabFile" && chmod 0400 "$keyTabFile"
+		wrKeyTabFile="/var/home/wavelet-root/.ssh/secrets/admin.keytab"
+		cp "$keyTabFile" "$wrKeyTabFile"
+		chown wavelet-root:wavelet-root "$wrKeyTabFile" && chmod 0400 "$wrKeyTabFile"
+		# wavelet-root contexts (enroll/deprovision watchers) run as UID 9337 and need read access.
+		echo "	Admin keytab extracted; automation no longer requires the admin password." >> "$logName"
+	else
+		echo "	WARNING: keytab extraction failed; falling back to password file." >> "$logName"
+	fi
 	# Ideally here, we could use REST calls w/ Unleashed to add our new CA to the AP
 	echo "SERVER_DOMAIN_ENROLLMENT_COMPLETE=1" >> "/etc/wavelet.conf"
 }
