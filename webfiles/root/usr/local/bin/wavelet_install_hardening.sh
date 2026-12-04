@@ -507,7 +507,7 @@ install_server_security_layer(){
 	kinit admin <<<"$administratorPassword"
 	# Ensure wavelet-root can get to the secrets file
 	keyTabFile="/var/secrets/admin.keytab"
-	if [[ -z "$DOMAIN "]]; then
+	if [[ -z "$DOMAIN" ]]; then
 		DOMAIN="$(dnsdomainname)"
 	fi
 	echo "Acquiring keytab for admin${DOMAIN^^}.."
