@@ -52,8 +52,7 @@ export_container_image(){
     registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
     local registry_url="$registry_addr:5000"
     echo -e "\n	Exporting $imageTarget to registry $registry_url"
-    # Stamp a push-time epoch into the image annotations so
-    # rebuild_container_image can do freshness checks
+    # Stamp a push-time epoch into the image annotations for freshness checks
     if podman image exists "localhost/$imageTarget"; then
         buildah config --annotation "wavelet.pushed=$(date +%s)" "localhost/$imageTarget" 2>/dev/null || \
             echo "	(note: could not stamp push-time annotation)"

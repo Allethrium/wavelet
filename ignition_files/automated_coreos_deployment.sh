@@ -6,42 +6,7 @@
 
 # 11/2026 Update - we now handle the ignition customization pass here
 
-wait_for_network() {
-	# Nm-waitonline is problematic at this boot stage, so we script it here.
-    local svr_host
-    svr_host="$(tr ' ' '\n' < /proc/cmdline | sed -n 's|^ignition.config.url=.*//\([^:/]*\).*|\1|p' | head -n1)"
-    [[ -z "$svr_host" ]] && svr_host="${WAVELET_SVR_HOST:-}"
-    local attempt=0
-    local max_attempts="${WAVELET_NET_RETRIES:-40}"
-    while (( attempt < max_attempts )); do
-        if ip -4 route show default | grep -q default; then
-            local net_ok=1
-            if [[ -n "$svr_host" ]]; then
-                if ! getent hosts "$svr_host" >/dev/null 2>&1; then
-                    net_ok=0
-                elif ! curl -sf --connect-timeout 3 -o /dev/null "http://${svr_host}:8080/" 2>/dev/null \
-                    && ! timeout 3 bash -c ">/dev/tcp/${svr_host}/8080" 2>/dev/null; then
-                    net_ok=0
-                fi
-            fi
-            if [[ "$net_ok" -eq 1 ]]; then
-                echo "	Network ready (default route present${svr_host:+, server ${svr_host} reachable})."
-                return 0
-            fi
-        fi
-        (( attempt++ ))
-        echo "	Waiting for network/DHCP.. (${attempt}/${max_attempts})"
-        sleep 3
-    done
-    echo -e "${RED}	Network not ready after $(( max_attempts * 3 ))s, aborting before install.${NC}" >&2
-    return 1
-}
-
 install_operatingSystem() {
-    if ! wait_for_network; then
-        echo -e "${RED}ERROR: network unavailable, refusing to install.${NC}" >&2
-        exit 1
-    fi
     # Dynamically detect which device to install to.
     nvme=$(lsblk -o name -lpn | grep "/dev/nvme" | head -n 1)
     sata=$(lsblk -o name -lpn | grep "/dev/sd" | head -n 1)
