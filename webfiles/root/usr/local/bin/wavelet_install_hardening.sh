@@ -303,8 +303,7 @@ iplink_create_ipvlan(){
 }
 
 kinit_admin(){
-	# Helper: kinit as admin using the keytab when available, falling back to the
-	# password file on first-run (before the keytab has been extracted).
+	# kinit as admin using the keytab when available
 	local keyTabFile; keyTabFile="/var/home/wavelet-root/.ssh/secrets/admin.keytab"
 	if [[ -s "$keyTabFile" ]]; then
 		kinit -k -t "$keyTabFile" admin
@@ -314,8 +313,7 @@ kinit_admin(){
 }
 
 get_dmpw(){
-	# Helper: retrieve the Directory Manager password from its TPM-sealed credential.
-	# Root/system context only - TPM is not reachable from systemd --user units.
+	# Retrieve the Directory Manager password from its TPM-sealed credential.
 	systemd-creds decrypt --name=ipa_dmpw /var/secrets/ipa_dmpw.cred
 }
 
@@ -337,10 +335,10 @@ configure_idm(){
 		echo "The domain Directory Manager password doesn't appear to be set, generating one." >> "$logName"
 		directoryManagerPassword="$(openssl rand -base64 24)"
 	fi
-	# Seal it immediately with the TPM (root context). Plaintext never lands on disk.
+	# Seal with TPM
 	printf '%s' "$directoryManagerPassword" | systemd-creds encrypt --name=ipa_dmpw - /var/secrets/ipa_dmpw.cred
 	chown root:root /var/secrets/ipa_dmpw.cred && chmod 0400 /var/secrets/ipa_dmpw.cred
-	# Re-read from the sealed blob so the install path below consumes exactly what was sealed.
+	# We need to re-read immediately
 	directoryManagerPassword="$(get_dmpw)"
 	echo -e "Generated variables:\n	Hostname: ${hostNameSys}\n	Domain: $DOMAIN\n	Kerberos Domain: ${DOMAIN^^}\n" \
 	  >> "$logName"
@@ -380,7 +378,7 @@ configure_idm(){
 	subnetDHCPRangeStart="$childSubnetNetworkAddr$(("${subnetRangeStart##*.}" + 63))"
 	subnetDHCPRangeEnd="$childSubnetNetworkAddr$(("${subnetRangeStart##*.}" + 127))"
 	echo -e "\nGenerated subnet data:\n$(ipcalc "${childSubnetNetworkAddr}${childSubnetRangeStart}${childSubnetCIDR}")" \
-	  >> /"$logName"
+	  >> "$logName"
 	echo -e "\nIPA Server will be granted IP Address:\n ${IPAServerHostIP}" \
 		>> "$logName"
 	#echo -e "\nDHCP ISC-Kea Server will be granted IP Address:\n ${DHCPServerHostIP}" \
@@ -510,11 +508,11 @@ install_server_security_layer(){
 	if [[ -z "$DOMAIN" ]]; then
 		DOMAIN="$(dnsdomainname)"
 	fi
-	echo "Acquiring keytab for admin${DOMAIN^^}.."
+	echo "Acquiring keytab for admin@${DOMAIN^^}.."
 	if ipa-getkeytab -p "admin@${DOMAIN^^}" -k "$keyTabFile"; then
 		chown root:root "$keyTabFile" && chmod 0400 "$keyTabFile"
 		wrKeyTabFile="/var/home/wavelet-root/.ssh/secrets/admin.keytab"
-		cp "$keyTabFile" "wrKeyTabFile"
+		cp "$keyTabFile" "$wrKeyTabFile"
 		chown wavelet-root:wavelet-root "$wrKeyTabFile" && chmod 0400 "$wrKeyTabFile"
 		# wavelet-root contexts (enroll/deprovision watchers) run as UID 9337 and need read access.
 		echo "	Admin keytab extracted; automation no longer requires the admin password." >> "$logName"
