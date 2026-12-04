@@ -37,8 +37,8 @@ systemd:
       enabled: true
       contents: |
         [Unit]
-        After=network-online.target
-        Wants=network-online.target
+        After=NetworkManager.service systemd-resolved.service
+        Wants=NetworkManager.service
         Before=systemd-user-sessions.service
         OnFailure=emergency.target
         OnFailureJobMode=replace-irreversibly
@@ -52,3 +52,6 @@ systemd:
         
         [Install]
         WantedBy=multi-user.target
+    # Mask wait-online unit for the duration of this live boot,
+    - name: NetworkManager-wait-online.service
+      mask: true
