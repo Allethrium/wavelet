@@ -84,7 +84,7 @@ event_server(){
 			[Install]
 			WantedBy=multi-user.target
 		EOF
-		systemctl start tftpd.service --now
+		systemctl enable tftpd.service --now
 		# PTP AES67 grandmaster clock for more accurate A/V sync
 		mkdir -p "/etc/systemd/system/ptp4l.service.d/"
 		cat > "/etc/systemd/system/ptp4l.service.d/override.conf" <<-EOF
@@ -776,6 +776,7 @@ configure_registry_sp(){
 configure_radius_sp(){
 	# Configures the RADIUS service principal and then calls the module to configure the RADIUS quadlet
 	ipa service-add "radius/$hostNameSys"
+	# Note we add dc1 with --hosts because it needs to manage this principal
 	ipa service-add-host --hosts="dc1.$DOMAIN" "radius/$hostNameSys"
 	ipa-getcert request \
 		-f "/etc/pki/tls/certs/radius.pem" \
@@ -819,7 +820,7 @@ configure_freeipa_8021x(){
 		policyset.set.2.default.class_id=validityDefaultImpl
 		policyset.set.2.default.name=Validity Default
 		policyset.set.2.default.params.range=3650
-		policyset.set.2.default.params.startTime=0"
+		policyset.set.2.default.params.startTime=0
 	EOF
 	# Remove 1024 bit keys from the keyParameters list
 	sed -i 's/policyset.set1.3.constraint.params.keyParameters=1024,2048,3072,4096,8192/policyset.set1.3.constraint.params.keyParameters=2048,3072,4096,8192/g' ca802_1xCert.txt
@@ -836,6 +837,8 @@ configure_freeipa_8021x(){
 		--file=ca802_1xCert.txt \
 		--store=true \
 		--desc="This certificate profile is for enrolling 802.1x certificates with IPA-RA agent authentication." >> "$logName"
+	# Remove temporary text files
+	rm ca802_1xCert.txt; rm ca802_1xCert.txt
 	# We are going to use IPA's groups feature to handle this
 	ipa hostgroup-add decoders --desc="All wavelet decoder devices"
 	ipa automember-add --type=hostgroup decoders
@@ -1005,7 +1008,7 @@ configure_wavelet_ap(){
 }
 
 configure_ap_video_optimization(){
-	# TODO - not used as the API is not published.
+	# TODO - not used as the API is not published by Ruckus/commscope for $REASONS.
 	local cookie_file; local base_url; local csrf_token; local xmlString
 	cookie_file="$1"
 	base_url="$2"
@@ -1126,10 +1129,10 @@ export_container(){
 		fail=0
 		echo -e "Pushing container $imageTarget to registry..${NC}"
 		podman push --format oci "localhost/$imageTarget" "$hostNameSys:5000/$imageTarget:latest" \
-			>> "./build_registry.log"
+			>> "/build_registry.log"
 	else
 		fail=1
-		echo -e "${RED}Unable to tag or push container image, possible package issue inside the container."
+		echo -e "${RED}Unable to tag or push container image, possible package issue inside the container.${NC}"
 		(( count++ ))
 		echo -e "Retrying as long as it takes (Retry attempts: $count)${NC}"
 	fi
@@ -1141,11 +1144,11 @@ build_container(){
 	imageTarget="$1"
 	containerFile="$2"
 	buildOptions="$3"
+	local fail
 	echo "Attempting container build: $imageTarget"
 	podman build "$buildOptions" -t "$imageTarget" \
     	-v="/var/home/wavelet/containerfiles:/mount:z" \
     	-f "/var/home/wavelet/containerfiles/$containerFile"
-	local fail
 	export_container "$imageTarget"
 	if [[ "${fail}" == "1" ]]; then
 		(( attempt++ ))
