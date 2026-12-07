@@ -35,24 +35,23 @@ test_newDevice(){
 		echo "	New input flag set, regenerating UltraGrid Encoder systemD unit.."
 		generate_local_args
 	else
-#		echo "	Input flag vacant, testing for encoder service.."
 		# Verify systemd unit is running, and that the command lines present correspond to contents of the device map file.
 		systemctl --user is-active UltraGrid.Encoder.service >/dev/null 2>&1 && echo "	Systemd unit active.. " || generate_local_args
-		commandLines=()
+		# Every mapped device must appear in the running unit as a whole -t entry.
+		local unitContents
+		unitContents="$(cat /var/home/wavelet/.config/systemd/user/UltraGrid.Encoder.service)"
+		local devicesMatching=true lineVar
 		while read -r line; do
+			[[ -z "$line" ]] && continue
 			lineVar="${line#*-t}"
-			commandLines+=("${lineVar% ,*}")
-		done <"$deviceMapFile"
-		local deviceMatching
-		for device in "${commandLines[@]}"; do
-			if [[ "$(cat /var/home/wavelet/.config/systemd/user/UltraGrid.Encoder.service)" == *"$device"* ]]; then
-				deviceMatching=true
-			else
-				deviceMatching=false
+			lineVar="${lineVar% ,*}"
+			lineVar="${lineVar# }"
+			if [[ "$unitContents" != *"-t $lineVar"* ]]; then
+				devicesMatching=false
+				break
 			fi
-		done
-		if [[ "$deviceMatching" == true ]]; then
-#			echo "	Device already present in running encoder unit, setting channel index.."
+		done <"$deviceMapFile"
+		if [[ "$devicesMatching" == true ]]; then
 			set_channelIndex
 		else
 			echo "	Device not present in running encoder unit, regenerating encoder systemd unit and restarting.."
@@ -139,11 +138,8 @@ generate_local_args(){
 		# Append to cmdline
 		commandLine="${commandLine} ${networkDeviceCmdLine}"
 	fi
-#    sed -i -e '/^[[:space:]]*$/d' -e '/^[^,]*,[^,]*,$/{n;d}' "$deviceMapFile" 2>/dev/null
 	echo -e "	Generated switcher device list for all local input devices is:\n${sortedLocalDevices[*]}"
 	echo -e "	Generated command line input into etcd is:\n		$commandLine\n		Converting to base64 and injecting to etcd.."
-#	encodedCommandLine="$(base64 -w 0 <<<"$commandLine")"
-#	KEYNAME="/HOSTS/$hostNameSys/local_encoder_command"; KEYVALUE="$encodedCommandLine"; write_etcd_global &
 	# Read the encoder selection, then pull the correct encoder cmdline
 	KEYNAME="/UI/GROUPS/$groupHash/control/activeCodec"; read_etcd_global
 	KEYNAME="/UI/GLOBALS/CODECS/$printvalue"; read_etcd_global
@@ -189,15 +185,9 @@ generate_systemd_unit(){
 		# Zero that out so nothing will be populated
 		unset serverInputvar
 	fi
-#	KEYNAME="/HOSTS/$hostNameSys/local_encoder_command"; read_etcd_global; localInputvar="$(base64 -d <<<"$printvalue")"
 	localInputvar="$commandLine"
 	# Check if blankstatus != 1
 	KEYNAME="/HOSTS/$hostNameSys/control/blankStatus"; read_etcd_global
-#	multiplier=""
-#	if [[ "$printvalue" == "0" ]]; then
-#		multiplier="-d multiplier:vulkan"
-#        echo "		Blank status is 0, adding a video output via multiplier!"
-#    fi
 	# This is a sparse array, not all values need to be set.
 	# Note excl_init so we don't open all the input devices at once.
 	commandLine=(\
@@ -206,11 +196,9 @@ generate_systemd_unit(){
 		[3]="--control-port 6162" \
 		[4]="-f V:rs:200:250" \
 		[11]="-t switcher:excl_init" [21]="$serverInputvar" [22]="$localInputvar" [29]="$audiovar" \
-#		[15]="$multiplier"
 		[31]="-c $encoderVar" \
 		[91]="-P 5004" [92]="-m $UGMTU" [93]="$destinationipv4")
 	ugargs="${commandLine[*]}"
-	KEYNAME="UG_ARGS"; KEYVALUE="$ugargs"; write_etcd
 	local binaryFile
 	if [[ -f "/var/wavelet_ramfs/ultragrid/squashfs-root/AppRun" ]]; then
 		binaryFile="/var/wavelet_ramfs/ultragrid/squashfs-root/AppRun"
@@ -237,8 +225,6 @@ generate_systemd_unit(){
 		[Install]
 		WantedBy=default.target
 		EOF
-	# Tell Wavelet I am the active encoder
-	KEYNAME="/HOSTS/$hostNameSys/ENCODER_ACTIVE"; KEYVALUE="1"; write_etcd_global &
 	# Tell wavelet my encoder IP address, which is always my active network connection
 	activeConnection="$(nmcli -t -f NAME,DEVICE c s -a | head -n 1)"
 	activeConnectionIP="$(nmcli dev show "${activeConnection#*:}" | grep 'ADDRESS' | awk '{print $2}' | head -n 1)"
@@ -251,34 +237,37 @@ generate_systemd_unit(){
 	# final: [V4L2 capture] 140 frames in 5.00074 seconds = 27.9959 FPS
 	# once this sequence has gone through we can be reasonably confident we are streaming video from a v4l2 device
 	# note we will need to make additions/mods if we aren't using v4l2 in future, say decklink etc.
-	MATCHES=0
-	local primedSet
-	if timeout 10 journalctl --user -u UltraGrid.Encoder -f 2>/dev/null | \
-	   while IFS= read -r line; do
-		   case "$line" in
-			   *vidcap_v4l2_init) ((new_matches++)) ;;
-			   *transmit*FEC*symbol*size*symbols*per*packet*payload*size*) ((new_matches++)) ;;
-			   *V4L2*capture]*frames*in*seconds*=*FPS) ((new_matches++)) ;;
-		   esac
-		   if (( new_matches >= 1 )) && [[ -z $primedSet ]]; then
-			   primedSet=1
-			   echo "		Encoder primed, setting key.."
-			   KEYNAME="/HOSTS/$hostNameSys/control/encoder_primed"; KEYVALUE="1"; write_etcd_global &
-		   fi
-		   if (( new_matches >= 3 )) && (( primedSet = 1 )); then
-		   		echo "		Encoder ready, setting key.."
-			   KEYNAME="/HOSTS/$hostNameSys/control/encoder_ready"; KEYVALUE="1"; write_etcd_global &
-			   break
-		   fi
-		done; then
+	# Watch the journal for the streaming signature sequence
+	local new_matches=0 encoderReady=0 primedSet=0 line
+	while IFS= read -r line; do
+		case "$line" in
+			*vidcap_v4l2_init) (( ++new_matches )) ;;
+			*transmit*FEC*symbol*size*symbols*per*packet*payload*size*) (( ++new_matches )) ;;
+			*V4L2*capture]*frames*in*seconds*=*FPS) (( ++new_matches )) ;;
+		esac
+		if (( new_matches >= 1 )) && (( primedSet == 0 )); then
+			primedSet=1
+			echo "		Encoder primed, setting key.."
+			KEYNAME="/HOSTS/$hostNameSys/control/encoder_primed"; KEYVALUE="1"; write_etcd_global &
+		fi
+		if (( new_matches >= 3 )); then
+			encoderReady=1
+			break
+		fi
+	done < <(timeout 10 journalctl --user -u UltraGrid.Encoder -f 2>/dev/null)
+	if (( encoderReady )); then
 		echo "	Multiple UltraGrid log patterns detected, encoder is encoding!"
+		KEYDATA="
+put /HOSTS/$hostNameSys/control/encoder_ready \"1\"
+put /HOSTS/$hostNameSys/control/healthStatus \"OK: ENC STARTUP SUCCESS\"
+
+"
+		write_etcd_txn "$KEYDATA" &
 	else
-		# timeout exited non-zero (124 = timed out)
 		echo "	Timeout waiting for encoder startup signatures."
 		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC STARTUP FAILURE"; write_etcd_global &
 		exit 1
 	fi
-	KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK: ENC STARTUP SUCCESS"; write_etcd_global &
 	echo "	UG Process generated and task started, moving on to setting channel index.."
 	set_channelIndex
 }
@@ -310,8 +299,9 @@ set_channelIndex(){
 		else
 			devicePath="$printvalue"
 			echo "	Requested input Hash; $requestedInputHash, path; $devicePath"
-			if grep -q "$devicePath" "$deviceMapFile" ; then
-				channelIndex="$(grep -F "$printvalue" "$deviceMapFile" | cut -d ',' -f1)"
+			# Match the device= field exactly so that something like /dev/video1 cannot resolve to a /dev/video10 entry.
+			if grep -qF "device=$devicePath:" "$deviceMapFile" ; then
+				channelIndex="$(grep -F "device=$devicePath:" "$deviceMapFile" | cut -d ',' -f1)"
 				echo "	Entry found in host device map file, with channel index: $channelIndex"
 			fi
 		fi
@@ -397,16 +387,6 @@ bannerTextGenerator(){
 		-colorspace sRGB /home/wavelet/banner.bmp
 	mogrify -format pam /home/wavelet/banner.bmp
 	echo "	Banner.pam generated for value $filter"
-	KEYNAME="/HOSTS/$hostNameSys/bannerCmd"; KEYVALUE="$(base64 <<<'--capture-filter logo:/home/wavelet/banner.pam:25:25')"; write_etcd_global
-}
-
-cleanUpStatusKeys(){
-	# Cleans the encoder key signals on exit
-#    KEYNAME="/HOSTS/$hostNameSys/ENCODER_ACTIVE"; delete_etcd_key_global  &
-    KEYNAME="/HOSTS/$hostNameSys/control/encoder_primed"; delete_etcd_key_global  &
-    KEYNAME="/HOSTS/$hostNameSys/control/encoder_ready"; delete_etcd_key_global  &
-    # We don't know if this is an "OK" situation.
-    KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK: LAUNCH SUCCESS"; write_etcd_global &
 }
 
 
@@ -419,7 +399,7 @@ cleanUpStatusKeys(){
 
 start_timer
 exec >/var/home/wavelet/logs/encoder.log 2>&1
-trap 'cleanUpStatusKeys; stop_timer "$timer_id_out"; echo "Total: ${timer_duration}s" >&2' EXIT
+trap 'stop_timer "$timer_id_out"; echo "Total: ${timer_duration}s" >&2' EXIT
 
 deviceMapFile="/var/home/wavelet/device_map"
 hostNameSys="$(hostname)"
@@ -455,11 +435,9 @@ exec >/var/home/wavelet/logs/encoder.log 2>&1
 
 if [[ -n "$networkDeviceInput" ]]; then
 	echo "	Network device input provided!"
-	KEYNAME="/HOSTS/$hostNameSys/NETWORK_DEVICE_INPUT"; KEYVALUE="$networkDeviceInput"; write_etcd_global &
 	networkDeviceCmdLine="$(base64 -d <<<"$networkDeviceInput")"
 else
 	unset networkDeviceInput
-	KEYNAME="/HOSTS/$hostNameSys/NETWORK_DEVICE_INPUT"; delete_etcd_key_global &
 fi
 
 # All encoders imply a reflector
