@@ -124,7 +124,20 @@ class Group {
 			// Local or self-reference – break chain if needed
 			if (group.isChained()) {
 				shouldUpdateChain = true;
+				console.log(`Group ${group.hashID}: unchaining from ${group.controls.chainedToGroup} via dropdown — notifying backend`);
+				// Ensure chaining status is set to null
+				void window.root.controlRequestManager.send({
+					operation: "GROUPCONTROL",
+					parentHash: group.hashID,
+					parentType: "group",
+					controlKey: "chainedToGroup",
+					controlValue: null,
+					toggleOn: false
+				});
 				group.controls.chainedToGroup = null;
+				// Chainable-input set changed: rebuild button cache and re-mark local active input
+				group.inputButtonMap.clear();
+				group.updateActiveState();
 			}
 			// Always propagate the newly selected local source to the backend
 			void window.root.controlRequestManager.send({
@@ -159,7 +172,8 @@ class Group {
 	}
 	async setActiveInput(hashID) {
 		// If this group is chained to another group, break the chain when selecting a local source
-		if (this.controls.chainedToGroup !== null && this.inputs.has(hashID)) {
+		// (isChained() also guards against the stale string 'null' value etcd can carry)
+		if (this.isChained() && this.inputs.has(hashID)) {
 			console.log(`Group ${this.hashID}: Breaking chain before setting local source ${hashID}`);
 			await window.root.controlRequestManager.send({
 				operation: "GROUPCONTROL",
@@ -3026,9 +3040,6 @@ async function createGroupElement(groupItem) {
 // These options instruct any UltraGrid display device to switch to a locally generated display input
 	let groupStaticsDiv = document.createElement("div");
 	groupStaticsDiv.classList.add('static_buttons_container');
-	if (groupItem.controls.chainedToGroup) {
-		groupStaticsDiv.classList.add('hidden');
-	}
 	let staticsSpan = document.createElement("span");
 	staticsSpan.textContent = "COMMON SOURCES";
 	staticsSpan.title = "Common sources are run locally on each display device, in order to save network bandwidth.";
@@ -3348,6 +3359,9 @@ function handleGroupEvents(event) {
 							controlValue: targetGroup.controls.sourceHash,
 							toggleOn: false
 						});
+					} else if (event.value === null || event.value === undefined || event.value === '' || event.value === 'null') {
+						groupItem.controls.chainedToGroup = null;
+						groupItem.updateActiveState();
 					}
 					// Rebuild input button cache since chainable inputs changed
 					groupItem.inputButtonMap.clear();
