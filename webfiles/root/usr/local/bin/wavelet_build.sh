@@ -130,7 +130,7 @@ detect_self(){
 	systemctl --user enable foot-server.socket --now
 	# We need a network connection first.
 	event_connectNetwork
-	if grep -q "^Provisioning process completed. Client ready for etcd access.." "/var/home/wavelet/logs/etcdlog.log"; then
+	if [[ "$BOOTSTRAP_COMPLETE" == "1" ]]; then
 		echo "Provisioning completed, detecting self via etcd.."
 		# We must get a ping from the server before continuing
 		# since we are already provisioned, a wifi connection by default is available
@@ -570,7 +570,7 @@ server_bootstrap(){
 		export HOST_IP="$serverIPAddress"
 		export INPUT_DEVICE_PRESENT="0"
 		export MOD_REVISION="$newVersion"
-		export SERVER_BOOTSTRAP_COMPLETE=1
+		export BOOTSTRAP_COMPLETE=1
 		export SERVER_FIRSTRUN_FLAG=1
 	EOF
 	echo -e "	Generated svr config:\n$(cat "$configContent")\n"
