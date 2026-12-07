@@ -267,7 +267,6 @@ inputError(){
 				echo -e "\033[32m	Experiencing error: $1!\033[0m" | systemd-cat -t "UltraGrid"
 				;;
 			3)
-				sed -i "s/export UG_ERROR_STATE=.*/export UG_ERROR_STATE=$errorCase/" "$HOME/config/$hostNameSys.conf"
 				echo -e "\033[32m	Experiencing error: $1!\033[0m" | systemd-cat -t "UltraGrid"
 				decoder_checkSubscription
 				;;
@@ -278,7 +277,6 @@ inputError(){
 			5)
 				echo -e "\033[32m	Error: $1 exceeds 30 seconds!  Terminating process!\033[0m" | systemd-cat -t "UltraGrid"
 				# Serious > 30second error, we let the watchdog kill the process
-				sed -i "s/^UG_RESTARTING=.*/UG_RESTARTING=1/" "$HOME/config/$hostNameSys.conf"
 				exit 1
 				;;
 		esac
@@ -288,7 +286,6 @@ inputError(){
 	send_keepalive
 	if (( badCounter > 50 && burstNotified == 0 )); then
 		burstNotified=1
-		sed -i "s/export UG_ERROR_STATE=.*/export UG_ERROR_STATE=BURST_ERROR/" "$HOME/config/$hostNameSys.conf"
 		generate_errorDisplay "ERR: ERROR BURST DETECTED"
 	fi
 }
@@ -333,7 +330,6 @@ decoder_checkSubscription(){
 				# 400 Bad Request, means the channelIndex wasn't valid,.
 				# Don't send keepalive and let decoder process regenerate ug servicefile.
 				echo "	ERROR: supplied channel index invalid, allowing systemd unit regeneration."
-				sed -i "s/^UG_RESTARTING=.*/UG_RESTARTING=1/" "$HOME/config/$hostNameSys.conf"
 				exit 1
 			fi
 		else
@@ -421,7 +417,6 @@ rotate_ug_log(){
 }
 
 reset_error_state(){
-    sed -i "s/export UG_ERROR_STATE=.*/export UG_ERROR_STATE=0/" "$HOME/config/$hostNameSys.conf"
     badCounter=0
     goodCounter=0
     badSwitchCounter=0
@@ -462,17 +457,10 @@ ROTATE_CHECK_LINES=500
 declare -gA errorSince
 declare -gA error_stages
 
-# Ensure the error-state marker exists in the config so sed replaces are reliable.
-if ! grep -q "^export UG_ERROR_STATE=" "$HOME/config/$hostNameSys.conf"; then
-	[[ -s "$HOME/config/$hostNameSys.conf" && -n "$(tail -c1 "$HOME/config/$hostNameSys.conf")" ]] && echo >> "$HOME/config/$hostNameSys.conf"
-	echo "export UG_ERROR_STATE=0" >> "$HOME/config/$hostNameSys.conf"
-fi
-
 trap 'handle_signal SIGINT'  INT
 trap 'handle_signal SIGTERM' TERM
 trap 'handle_signal SIGUSR1' USR1
 trap 'cleanup EXIT' EXIT
-
 
 # Note that each timer has a specific timer_id
 start_timer
