@@ -5,7 +5,6 @@
 # It concatenates any available local input devices into a switcher command line and intelligently launches them.
 
 trap 'stop_timer' EXIT
-set -x
 # By the time this module is called, there should already be validation that an encoder task is supposed to be running!
 
 # Etcd Interaction hooks (calls wavelet_etcd_interaction.sh, which more intelligently handles security layer functions as necessary)

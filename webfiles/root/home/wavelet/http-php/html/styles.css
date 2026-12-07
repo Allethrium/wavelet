@@ -613,20 +613,25 @@ input.openHostMenuCheckbox[type="radio"]:checked ~ .hostMenuIconToggle > .diagon
 
 /* ==================== Toggle Switches ==================== */
 .toggle {
+    --sw-w: 2.6em;
+    --sw-h: 1.35em;
+    --sw-knob: calc(var(--sw-h) - .4em);
+    --sw-inset: .2em;
     cursor: pointer;
     display: inline-flex;
+    align-items: center;
     gap: 6px;
     padding: 1px 10px;
-    position: relative;
-    top: -15%;
+    position: static;
+    top: auto;
 }
 
 .toggleSwitch {
     display: inline-block;
     background: #ccc;
-    border-radius: 16px;
-    width: 40px;
-    height: 20px;
+    border-radius: calc(var(--sw-h) / 2);
+    width: var(--sw-w);
+    height: var(--sw-h);
     position: relative;
     flex-shrink: 0;
     transition: background 0.25s;
@@ -643,12 +648,13 @@ input.openHostMenuCheckbox[type="radio"]:checked ~ .hostMenuIconToggle > .diagon
     background: linear-gradient(to bottom, #fff 0%, #eee 100%);
     border-radius: 50%;
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
-    width: 14px;
-    height: 14px;
+    width: var(--sw-knob);
+    height: var(--sw-knob);
     position: absolute;
-    top: 3px;
-    left: 3px;
-    transition: left 0.25s;
+    top: var(--sw-inset);
+    left: var(--sw-inset);
+    /* transform (not left) so the slide is compositor-friendly */
+    transition: transform 0.25s;
 }
 
 .toggle:hover .toggleSwitch:before {
@@ -661,13 +667,22 @@ input.openHostMenuCheckbox[type="radio"]:checked ~ .hostMenuIconToggle > .diagon
 }
 
 .toggle-checkbox:checked + .toggleSwitch:before {
-    left: 24px;
+    /* Travel = full track width minus one track height (two insets + knob),
+       expressed from the same tokens as the switch geometry. */
+    transform: translateX(calc(var(--sw-w) - var(--sw-h)));
 }
 
 .toggle-checkbox {
     position: absolute;
     visibility: hidden;
     opacity: 0;
+}
+
+/* Keyboard focus ring — the checkbox itself is visually hidden, so the ring
+   goes on the switch. */
+.toggle-checkbox:focus-visible + .toggleSwitch {
+    outline: 2px solid var(--color-cyan);
+    outline-offset: 2px;
 }
 
 .toggle-label {
@@ -721,7 +736,7 @@ input.openHostMenuCheckbox[type="radio"]:checked ~ .hostMenuIconToggle > .diagon
 .groups_divider_inner {
     display: flex;
     flex-grow: 1;
-    flex-direction: column;
+    flex-direction: row;
     justify-items: start;
     margin: 8px;
     background: var(--color-bg-dark);
@@ -991,7 +1006,8 @@ body {
 .device_controls_inline {
     display: inline-flex;
     flex-direction: row;
-    vertical-align: super;
+    align-items: center;
+    vertical-align: middle;
     margin: var(--margin-large);
 }
 
@@ -1391,22 +1407,6 @@ body {
     .inputTextbox {
         padding: .3em 3em;
         font-size: 16px;
-    }
-
-    .toggleSwitch {
-        width: 50px;
-        height: 26px;
-    }
-
-    .toggleSwitch:before {
-        width: 20px;
-        height: 20px;
-        top: 3px;
-        left: 3px;
-    }
-
-    .toggle-checkbox:checked + .toggleSwitch:before {
-        left: 27px;
     }
 
     .toggle-label {

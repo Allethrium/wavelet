@@ -113,6 +113,7 @@ function validateValue($function, $value): void
 		"audioStatus",
 		"bannerStatus",
 		"blankStatus",
+		"casting",
 		"deprovision",
 		"directMode",
 		"livestreamStatus",
@@ -424,6 +425,60 @@ switch ($type) {
 		}
 		break;
 
+	// Input operations.
+	case "INPUT": {
+		switch ($operation) {
+			case 'INPUTCONTROL':
+				$parts = explode(':', $opData, 3);
+				error_log("DEBUG: INPUTCONTROL parts: " . implode(", ", $parts));
+				if (count($parts) < 2) {
+					error_log("ERROR: Missing data in INPUTCONTROL");
+					http_response_code(400);
+					echo json_encode(["error" => "Missing data"]);
+					return;
+				}
+				$subOperation = $parts[0];
+				$dataValue    = $parts[1];
+				$toggle       = $parts[2] ?? null;
+				if ($hashID === null || $hashID === '' || $parentHash === null || $parentHash === '') {
+					error_log("ERROR: Missing hashID or parentHash for INPUT control");
+					http_response_code(400);
+					echo json_encode(["error" => "Missing hashID or parentHash"]);
+					return;
+				}
+				// parentHash must be a host
+				// hashID may be a static option (0/1/2) or a real input hash.
+				require_valid_hash($parentHash);
+				if (!is_valid_input_hash($hashID)) {
+					error_log("SET_CONTROL: ERROR: Rejecting INPUTCONTROL for invalid input hash: " . var_export($hashID, true));
+					http_response_code(400);
+					echo json_encode(["error" => "Invalid input hash"]);
+					return;
+				}
+				// Toggle-style control writes (e.g. directMode, casting)
+				if ($toggle === "TOGGLE") {
+					validateValue($subOperation, $dataValue);
+					$prefixstring = "/UI/HOSTS/$parentHash/inputs/$hashID/control/$subOperation";
+					$keyValue = $dataValue;
+				} else {
+					// Non-boolean input controls would be added here as needed.
+					$prefixstring = null;
+					$keyValue = null;
+				}
+				break;
+			default:
+				error_log("SET_CONTROL: ERROR: Unknown INPUT operation: " . $operation);
+				http_response_code(400);
+				echo json_encode(["error" => "Unknown INPUT operation: " . $operation]);
+				return;
+		}
+		if (isset($prefixstring, $keyValue)) {
+			$keyPrefix = base64_encode($prefixstring);
+			$keyValue = base64_encode($keyValue);
+			set_etcd($token, $keyPrefix, $keyValue);
+		}
+		break;
+	}
 	// Host operations
 	case "HOST": {
 		switch ($operation) {
@@ -471,7 +526,11 @@ switch ($type) {
 							// I.E PARENT_HOSTNAME;DEVICE LABEL;DEVICE_FULLPATH:DEVICE_TYPE
 							// I.E svr.wavelet.allethrium;IPEVO_Ziggi-HD_Plus:USB-14.0-5.4;/dev/video2/;HOST
 							// I.E 192.168.1.3;NDI1231511Box;00:11:22:33:44;NDI
-							// explode it
+							// CAUTION: the device string itself contains colons, so
+							// $dataValue (parts[1] of the colon explode) is truncated.
+							// Recover the complete payload from $opData after the
+							// operation name before splitting on semicolons.
+							$fullDeviceString = substr($opData, strlen($subOperation) + 1);
 							if ($parentHash === null || $parentHash === '') {
 								// Guard against malformed writes
 								error_log("ERROR: Missing parentHash for inputRelabel");
@@ -489,7 +548,13 @@ switch ($type) {
 								echo json_encode(["error" => "Invalid input hash"]);
 								return;
 							}
-							$inputParts = explode(";", $dataValue);
+							$inputParts = explode(";", $fullDeviceString);
+							if (count($inputParts) < 4) {
+								error_log("SET_CONTROL: ERROR: Malformed device string for inputRelabel: " . var_export($fullDeviceString, true));
+								http_response_code(400);
+								echo json_encode(["error" => "Malformed device string"]);
+								return;
+							}
 							$parentHostName = $inputParts[0];
 							$label = $inputParts[1];
 							$inputPath = $inputParts[2];

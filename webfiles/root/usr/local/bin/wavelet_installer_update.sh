@@ -255,7 +255,7 @@ install_wavelet_modules(){
 #
 #####
 
-set -x
+
 hostNameSys=$(hostname)
 
 source "/etc/wavelet.conf"

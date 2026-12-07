@@ -119,18 +119,43 @@ function parse_hosts_and_inputs($dataArray) {
                 $hosts[$hostHash]['controls'][$controlName] = $value;
             }
         } elseif (str_contains($key, '/inputs/')) {
-            $parsedKeys = explode(";", $value);
-            $inputLabel = $parsedKeys[1] ?? "";
-            $subType = end($parsedKeys) ?? '';
-            $hosts[$hostHash]['inputs'][] = [
-                'hashID' => $hostParts[5],
-                'keyFull' => $value,
-                'labelText' => $inputLabel,
-                'type' => 'input',
-                'subType' => $subType,
-                'parentHashID' => $hosts[$hostHash]['hashID'] ?? null,
-                'isActive' => false // always false
-            ];
+            $inputHash = $hostParts[5] ?? null;
+            if ($inputHash === null) {
+                continue;
+            }
+            // Find (or create) this input's record
+            $inputIndex = null;
+            foreach ($hosts[$hostHash]['inputs'] as $idx => $existingInput) {
+                if ($existingInput['hashID'] === $inputHash) {
+                    $inputIndex = $idx;
+                    break;
+                }
+            }
+            if ($inputIndex === null) {
+                $hosts[$hostHash]['inputs'][] = [
+                    'hashID' => $inputHash,
+                    'keyFull' => '',
+                    'labelText' => 'Input ' . substr($inputHash, 0, 8),
+                    'type' => 'input',
+                    'subType' => 'net',
+                    'parentHashID' => $hosts[$hostHash]['hashID'] ?? null,
+                    'isActive' => false, // always false
+                    'controls' => []
+                ];
+                $inputIndex = count($hosts[$hostHash]['inputs']) - 1;
+            }
+            if (str_contains($key, '/control/')) {
+                // This is a Per-input control key
+                $controlName = $hostParts[count($hostParts) - 1];
+                $hosts[$hostHash]['inputs'][$inputIndex]['controls'][$controlName] = $value;
+            } else {
+                $parsedKeys = explode(";", $value);
+                $inputLabel = $parsedKeys[1] ?? "";
+                $subType = end($parsedKeys) ?? '';
+                $hosts[$hostHash]['inputs'][$inputIndex]['keyFull'] = $value;
+                $hosts[$hostHash]['inputs'][$inputIndex]['labelText'] = $inputLabel;
+                $hosts[$hostHash]['inputs'][$inputIndex]['subType'] = $subType;
+            }
         }
     }
 	return array_values($hosts);

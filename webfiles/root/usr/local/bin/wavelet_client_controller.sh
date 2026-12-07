@@ -622,7 +622,7 @@ toggle_userInterface() {
 		# Send more insistent termination signal to firefox if still running (hung etc.)
 		# pkill firefox
 	else
-		echo "	Enabling Web interface on this host.  Recommend kb/mouse as Human Interface Device!"
+		echo "	Enabling Web interface on this host.  Recommend keyboard/mouse as Human Interface Device!"
 		notify-send -e "UI Enabled"
 		# Determine workspace for enabling UI
 		if [[ "$hostNameSys" == *"svr"* ]]; then

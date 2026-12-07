@@ -288,7 +288,7 @@ class Host {
 		this.controls.GROUP = newGroupHash;
 		// Move the host DOM element to the new group
 		if (newGroupInstance && newGroupInstance.element) {
-			newGroupInstance.element.appendChild(this.element);
+			newGroupInstance.element.hostElementsDiv.appendChild(this.element);
 		}
 		// Handle input re-registration if group changed
 		if (newGroupHash !== oldGroupHash && newGroupInstance) {
@@ -329,45 +329,43 @@ class Host {
 			container.appendChild(document.createTextNode(`HOST: ${escapeHTML(this.controls.label)}`));
 		}
 		// Every client gets a health status indicator
-		// Blank control button is added in both modes UNLESS we are a net device
-		// console.log("Host data:" + element.dataset.host);
-		if (this.hostType === "net" || this.hostType === "svr") {
+		// Blank control button is added in both modes UNLESS we are a net device.
+		const classificationType = this.hostType ?? this.controls.type ?? this.type;
+		if (classificationType === "net" || classificationType === "svr") {
 			console.info("Net host or server detected, not generating blank button..");
 			// perhaps change the color style here to differentiate it from wavelet hosts
 		} else {
-			if (this.hostType !== "net" && this.hostType !== "svr") {
-				const blankButton = createUnifiedButton({
-					parentItem: this,
-					parentHash: this.hashID,
-					groupHash: this.controls.GROUP,
-					control: "blankStatus",
-					title: "Toggle video display output on this host",
-					dataLabel: "⬛ BLANK",
-					operation: "HOSTCONTROL",
-					value: this.controls.blankStatus,
-					buttonCategory: "HOST",
-					toggleOn: true
-				});
-				buttonsDiv.appendChild(blankButton);
-				addEmitterListener(blankButton, this, 'blankStatus');
-				const uiNotifierDiv = createUINotifier(this);
-				addEmitterListener(uiNotifierDiv, this, "UIEnable");
-			}
+			const blankButton = createUnifiedButton({
+				parentItem: this,
+				parentHash: this.hashID,
+				groupHash: this.controls.GROUP,
+				control: "blankStatus",
+				title: "Toggle video display output on this host",
+				dataLabel: "⬛ BLANK",
+				operation: "HOSTCONTROL",
+				value: this.controls.blankStatus,
+				buttonCategory: "HOST",
+				toggleOn: true
+			});
+			buttonsDiv.appendChild(blankButton);
+			addEmitterListener(blankButton, this, 'blankStatus');
+			createUINotifier(this);
 		}
-		if ((this.controls.type === "ENC" || this.controls.type === "svr")) {
+		if (classificationType === "ENC" || classificationType === "svr") {
 			this.encNotifier = createENCNotifier(this);
 			buttonsDiv.appendChild(this.encNotifier);
 		}
-		if (this.type === "NDI") {
+		if (classificationType === "NDI") {
 			this.ndiNotifier = createNDINotifier(this);
 			buttonsDiv.appendChild(this.ndiNotifier);
 		}
-		if (this.type === "RTSP") {
+		if (classificationType === "RTSP") {
 			this.rtspNotifier = createRTSPNotifier(this);
 			buttonsDiv.appendChild(this.rtspNotifier);
 		}
 		if (this.controls.UIEnable === "1") {
-			buttonsDiv.appendChild(createUINotifier(this));
+			// createUINotifier is idempotent and appends the badge itself when enabled
+			createUINotifier(this);
 		}
 		container.appendChild(buttonsDiv);
 		return container;
@@ -449,7 +447,11 @@ class Host {
 		const inputElement = inputInstance.element;
 		let group = window.root.groups.get(this.controls.GROUP);
 		if (group) {
-			group.unregisterInput(inputInstance.hashID);
+			group.unregisterInput(inputInstance);
+		}
+		// Clean up emitter subscriptions on the input's DOM elements
+		if (inputElement && inputElement._cleanupEmitter) {
+			inputElement._cleanupEmitter();
 		}
 		// Remove from global inputs map
 		window.root.inputs.delete(inputInstance.hashID);
@@ -463,20 +465,59 @@ class Host {
 		inputInstance.element = null;
 	}
 	unregisterHost(){
-		// destroy the host object instance and all DOM elements
+		// Destroy this host instance
+		console.log(`Unregistering host ${this.hashID} (${this.controls?.label || 'unknown label'})`);
+		// Get a working copy of the keys
+		for (const inputInstance of Array.from(this.inputs.values())) {
+			this.unregisterInput(inputInstance);
+		}
+		this.inputs.clear();
+		// Clean up emitter subscriptions on the host element's descendants
+		if (this.element) {
+			const cleanupFunctions = this.element.querySelectorAll('[data-parent-hash]');
+			cleanupFunctions.forEach(el => {
+				if (el._cleanupEmitter) el._cleanupEmitter();
+			});
+			if (this.element.parentNode) {
+				this.element.remove();
+			}
+			this.element = null;
+		}
+		// Detach the UI container reference if it was never appended to the element
+		this.uiContainer = null;
+		// Release the UI notifier's dedicated subscription, if one exists
+		if (this._uiNotifierCleanup) this._uiNotifierCleanup();
+		// Remove from the global registry
+		window.root.hosts.delete(this.hashID);
+		// Clear the emitter itself to release all stored callbacks
+		if (this.emitter) {
+			this.emitter.listeners.clear();
+		}
 	}
 }
 
 class Input {
 	constructor(data) {
 		this.hashID = data.hashID;
-		// this.dataString = data.keyFull; // keyFull
+		// Full semicolon-delimited device string for this input:
+		// PARENT_HOSTNAME;DEVICE LABEL;DEVICE_FULLPATH:DEVICE_TYPE
+		// The relabel flow rebuilds this string with the new label and sends it back.
+		this.keyFull = data.keyFull || "";
 		this.labelText = data.labelText;
 		this.type = data.type;
 		this.subType = data.subType || "net";
 		this.hostHash = data.hostHash;
 		this.active = data.isActive;
 		this.direct = data.directMode;
+		this.casting = data.casting;
+		// Per-input control keys to ensure proper refresh state on page load
+		this.controls = data.controls || {};
+		if (this.direct === undefined && this.controls.directMode !== undefined) {
+			this.direct = this.controls.directMode;
+		}
+		if (this.casting === undefined && this.controls.casting !== undefined) {
+			this.casting = this.controls.casting;
+		}
 		// Add update tracking
 		this.lastUpdate = null; // TODO - should be timestamp
 	}
@@ -605,13 +646,13 @@ class DragDropManager {
 class ControlRequestManager {
 	async send(options) {
 		const payload = {
-			hash: options.parentHash,
+			hash: options.hashID ?? options.parentHash,
 			request: options.operation,
 			data: options.extraData || null,
-			type: options.parentType.toUpperCase(),
+			type: options.parentType?.toUpperCase(),
 			parentHash: options.parentHash
 		};
-		if (options.operation === 'GROUPCONTROL' || options.operation === 'HOSTCONTROL' || options.operation === 'GLOBALSCONTROL') {
+		if (options.operation === 'GROUPCONTROL' || options.operation === 'HOSTCONTROL' || options.operation === 'GLOBALSCONTROL' || options.operation === 'INPUTCONTROL') {
 			payload.data = options.toggleOn
 				? `${options.controlKey}:${options.controlValue}:TOGGLE`
 				: `${options.controlKey}:${options.controlValue}`;
@@ -1093,8 +1134,9 @@ function fetchData() {
 							type: "input",
 							subType: input.subType,
 							hostHash: input.parentHashID,
-							active: input.isActive || false,
-							direct: input.directMode ?? 1 // used to toggle ingestion into UltraGrid or for clients to subscribe direct
+							isActive: input.isActive || false,
+							directMode: input.directMode ?? 1,
+							controls: input.controls || {}
 						};
 						console.log(`Creating class instance for input hash: ${input.hashID}`);
 						const inputInstance = new Input(inputData)
@@ -1120,18 +1162,23 @@ function fetchData() {
 //
 
 
-function createToggleBox(parentInstance, controlKey, controlLabel) {
-	// General function to create a toggle box object
+function createToggleBox(parentInstance, controlKey, controlLabel, options = {}) {
+	// General function to create a toggle box object.
+	// The parent instance determines the types
+	//   Group instance  -> GROUPCONTROL,  hash = group hash
+	//   Host instance   -> HOSTCONTROL,   hash = host hash
+	//   Input instance  -> INPUTCONTROL,  hash = INPUT hash, parentHash = owning host hash
 	const container = document.createElement("div");
-	// Perform checks on the parentElement dataset
-	const toggleValue = parentInstance.controls?.[controlKey] ?? false;
-	const isChecked = (toggleValue === 1 || toggleValue === true || toggleValue === '1');
+	// Perform checks on the parent instance
+	const initialValue = options.initialValue ?? parentInstance.controls?.[controlKey] ?? false;
+	const isChecked = (initialValue === 1 || initialValue === true || initialValue === '1' || initialValue === "1");
 	const toggleHTML = `
 		<label class="toggle">
 			<input type="checkbox" 
 				title="Enable function: ${controlLabel}"
 				id="${controlKey}_toggle_checkbox" 
 				class="toggle-checkbox"
+				data-control="${controlKey}"
 				${isChecked ? 'checked' : ''}
 			>
 			<span class="toggleSwitch"></span>
@@ -1143,21 +1190,37 @@ function createToggleBox(parentInstance, controlKey, controlLabel) {
 	const labelElement = temp.firstChild;
 	container.appendChild(labelElement);
 	const toggleElement = labelElement.querySelector('.toggle-checkbox');
-	let operationType = "?";
+	let operationType = null;
+	let parentType = null;
+	let targetHash = parentInstance.hashID;
+	let targetParentHash = parentInstance.hashID;
+	if (parentInstance instanceof Group) {
+		operationType = "GROUPCONTROL";
+		parentType = "group";
+	} else if (parentInstance instanceof Host) {
+		operationType = "HOSTCONTROL";
+		parentType = "host";
+	} else if (parentInstance instanceof Input) {
+		operationType = "INPUTCONTROL";
+		targetHash = parentInstance.hashID;       // the input itself owns the control
+		targetParentHash = parentInstance.hostHash; // the backend writes under /UI/HOSTS/<host>/inputs/...
+		parentType = "input";
+	}
 	if (toggleElement) {
 		toggleElement.addEventListener('change', function () {
-			if (parentInstance instanceof Group) {
-				operationType = "GROUPCONTROL"
-			} else if (parentInstance.type === "host") {
-				operationType = "HOSTCONTROL";
+			if (!operationType) {
+				console.error(`createToggleBox: unsupported parent for "${controlKey}" toggle:`, parentInstance);
+				this.checked = !this.checked; // revert the UI to match backend state
+				return;
 			}
 			const controlValue = this.checked ? "1" : "0";
 			void window.root.controlRequestManager.send({
 				operation: operationType,
-				parentHash: parentInstance.hashID,
+				parentHash: targetParentHash,
+				hashID: targetHash,
 				controlKey: controlKey,
 				controlValue: controlValue,
-				parentType: parentInstance.type,
+				parentType: parentType,
 				toggleOn: controlValue
 			});
 		});
@@ -1173,6 +1236,8 @@ function createCodecDropdown(groupItem) {
 	select.addEventListener("focus", () => select.classList.add("open"));
 	return select;
 }
+
+const codecDropdownRegistry = new WeakMap();
 
 function refreshCodecDropdown(select, groupItem) {
 	// Ensure root object exists and has codecs
@@ -1223,7 +1288,20 @@ function refreshCodecDropdown(select, groupItem) {
 		});
 		newSelect.appendChild(thisGroupOptgroup);
 	}
-	document.addEventListener('codecDropdownRefresh', () => refreshCodecDropdown(newSelect, groupItem));
+	let registryEntry = codecDropdownRegistry.get(groupItem);
+	if (!registryEntry) {
+		registryEntry = { select: newSelect, handler: null };
+		registryEntry.handler = () => {
+			const entry = codecDropdownRegistry.get(groupItem);
+			if (entry?.select) {
+				refreshCodecDropdown(entry.select, groupItem);
+			}
+		};
+		document.addEventListener('codecDropdownRefresh', registryEntry.handler);
+		codecDropdownRegistry.set(groupItem, registryEntry);
+	} else {
+		registryEntry.select = newSelect;
+	}
 	newSelect.addEventListener("change", () => {
 		const selectedCodec = newSelect.value;
 		console.log("Codec changed to:", selectedCodec);
@@ -1237,7 +1315,8 @@ function refreshCodecDropdown(select, groupItem) {
 			parentType: "group",
 			toggleOn: false
 		});
-		document.dispatchEvent(new Event('codecDropdownRefresh'));
+		// Refresh THIS select directly
+		refreshCodecDropdown(newSelect, groupItem);
 	});
 }
 
@@ -1266,14 +1345,11 @@ async function createSourceDropdown(groupItem) {
 	const unsubscribeInputRegistered = groupItem.emitter.on('inputRegistered', () => {
 		refreshDropdown(groupItem, true);
 	});
-	// Local: rebuild this group's dropdown when its own active source changes, so the
-	// selected value / active marker in the dropdown reflects the current selection.
-	// broadcast=true so neighbors learn of the new active source.
+	// Local: rebuild this group's dropdown when its own active source changes
 	const unsubscribeActiveInputChange = groupItem.emitter.on('activeInputChange', () => {
 		refreshDropdown(groupItem, true);
 	});
-	// Local: rebuild when an input is removed from this group. broadcast=true so
-	// neighbors drop it from their "Other Chainable Inputs" section.
+	// Local: rebuild when an input is removed from this group
 	const unsubscribeInputUnregistered = groupItem.emitter.on('inputUnregistered', () => {
 		refreshDropdown(groupItem, true);
 	});
@@ -1289,7 +1365,7 @@ async function createSourceDropdown(groupItem) {
 	return select;
 }
 
-function refreshDropdown(groupInstance) {
+function refreshDropdown(groupInstance, broadcast = false) {
 	// Ensure we're working with a Group class instance
 	if (!(groupInstance instanceof Group)) {
 		console.warn(`refreshDropdown: Expected Group instance, got ${groupInstance?.constructor?.name || typeof groupInstance}`);
@@ -1345,7 +1421,7 @@ function refreshDropdown(groupInstance) {
 	} finally {
 		select.dataset.isRefreshing = 'false';
 	}
-	if (previousActive !== newActive) {
+	if (broadcast || previousActive !== newActive) {
 		// Emit a dropdown refresh notice for other groups
 		if (window.root?.activeGroupInputsEmitter) {
 			// would a build array from group in window.root.groups -> remove self -> forEach hashID in array, emit directly
@@ -1557,7 +1633,7 @@ async function createHostElement(hostInstance) {
 	const parentGroupHash = hostInstance.controls.GROUP;
 	const groupInstance = window.root.groups.get(parentGroupHash);
 	if (groupInstance.element) {
-		groupInstance.element.appendChild(divEntry);
+		groupInstance.element.hostElementsDiv.appendChild(divEntry);
 	} else {
 		console.warn("No group element after creation attempt!");
 	}
@@ -1791,52 +1867,50 @@ function createENCNotifier(hostInstance) {
 	return encNotifierDiv;
 }
 
+function renderUINotifierState(hostInstance, value) {
+	// Pure state render
+	const uiNotifierDiv = hostInstance.uiNotifier;
+	if (!uiNotifierDiv) return;
+	uiNotifierDiv.setAttribute('data-active', String(value));
+	const isEnabled = value === 1 || value === "1" || value === true;
+	const buttonsDiv = hostInstance.element?.querySelector('.host-buttons');
+	if (isEnabled) {
+		if (buttonsDiv && uiNotifierDiv.parentNode !== buttonsDiv) {
+			buttonsDiv.appendChild(uiNotifierDiv); // appendChild moves, never duplicates
+		}
+	} else {
+		if (uiNotifierDiv.parentNode) {
+			uiNotifierDiv.remove();
+		}
+	}
+}
+
 function createUINotifier(hostInstance) {
 	// Create the UI notifier element
+	if (hostInstance.uiNotifier) {
+		renderUINotifierState(hostInstance, hostInstance.controls.UIEnable ?? 0);
+		return hostInstance.uiNotifier;
+	}
+	// Create the element
 	const uiNotifierDiv = document.createElement("div");
 	uiNotifierDiv.classList.add("ui-notifier");
 	uiNotifierDiv.title = "This client has its UI enabled";
 	const uiNotifierText = document.createTextNode("UI");
 	uiNotifierDiv.appendChild(uiNotifierText);
-	// Set initial state based on controls
-	const uiEnabledValue = hostInstance.controls.UIEnable ?? 0;
-	uiNotifierDiv.setAttribute('data-active', uiEnabledValue);
-	// Only append to DOM if UI is enabled (value = 1)
-	if (uiEnabledValue === 1) {
-		const buttonsDiv = hostInstance.element?.querySelector('.host-buttons');
-		if (buttonsDiv) {
-			// Remove existing notifier if one exists
-			const existingNotifier = buttonsDiv.querySelector('.ui-notifier');
-			if (existingNotifier) existingNotifier.remove();
-			buttonsDiv.appendChild(uiNotifierDiv);
-			hostInstance.uiNotifier = uiNotifierDiv;
-		}
-	} else {
-		// If UI is disabled (value = 0), don't append to DOM (invisible)
-		hostInstance.uiNotifier = uiNotifierDiv;
-	}
-	// Subscribe to host emitter for real-time updates
+	hostInstance.uiNotifier = uiNotifierDiv;
 	if (hostInstance.emitter) {
-		hostInstance.emitter.on('controlUpdate', (data) => {
+		const uiNotifierHandler = (data) => {
 			if (data.controlName === 'UIEnable') {
-				const newValue = data.newValue;
-				const isEnabled = newValue === "1" || newValue === 1 || newValue === true;
-				uiNotifierDiv.setAttribute('data-active', String(newValue));
-				if (isEnabled) {
-					const buttonsDiv = hostInstance.element?.querySelector('.host-buttons');
-					if (buttonsDiv) {
-						const existing = buttonsDiv.querySelector('.ui-notifier');
-						if (existing) existing.remove();
-						buttonsDiv.appendChild(uiNotifierDiv);
-					}
-				} else {
-					if (uiNotifierDiv.parentNode) {
-						uiNotifierDiv.remove();
-					}
-				}
+				renderUINotifierState(hostInstance, data.newValue);
 			}
-		});
+		};
+		hostInstance.emitter.on('controlUpdate', uiNotifierHandler);
+		hostInstance._uiNotifierCleanup = () => {
+			hostInstance.emitter.off('controlUpdate', uiNotifierHandler);
+			delete hostInstance._uiNotifierCleanup;
+		};
 	}
+	renderUINotifierState(hostInstance, hostInstance.controls.UIEnable ?? 0);
 	return uiNotifierDiv;
 }
 
@@ -2010,17 +2084,17 @@ function createTextBox(itemInstance, spanText, targetAttribute) {
 	labelTextBox.setAttribute("type", "text");
 	labelTextBox.setAttribute("class", "inputTextbox");
 	labelTextBox.setAttribute("title", "Click and enter text to change this data, it will become set on click-off");
-	labelTextBox.dataset.originalValue = currentValue;
 	labelTextBox.dataset.targetAttribute = targetAttribute; // Store for reference
-	labelTextBox.innerHTML = escapeHTML(itemInstance.controls?.[targetAttribute] || itemInstance[targetAttribute] || "");
+	const initialText = String(itemInstance.controls?.[targetAttribute] ?? itemInstance[targetAttribute] ?? "");
+	labelTextBox.value = initialText;
+	labelTextBox.dataset.originalValue = initialText;
 	labelTextBox.addEventListener('focus', function () {
 		let oldLabelValue = this.value;
 		console.log('picking up text: ' + oldLabelValue);
 	});
 	labelTextBox.addEventListener('blur', function () {
-		let oldLabelValue = this.innerHTML;
-		let updatedText = escapeHTML(this.value);
-		if (oldLabelValue === updatedText) {
+		const updatedText = this.value;
+		if (labelTextBox.dataset.originalValue === updatedText) {
 			console.log("Values have not changed, doing nothing");
 		} else {
 			console.log(
@@ -2058,8 +2132,9 @@ function createTextBox(itemInstance, spanText, targetAttribute) {
 					toggleOn: false
 				}).then(() => {
 					// For class instances, update the 'controls' object directly
-					// TODO - this should now reflect the target atrribute since it may not always be relabel
 					itemInstance.controls[targetAttribute] = updatedText;
+					// Re-anchor the change-check baseline
+					labelTextBox.dataset.originalValue = updatedText;
 				});
 			}
 		}
@@ -2408,17 +2483,11 @@ function addEmitterListener(element, parentItem, controlKeyOverride) {
 			}
 		}
 	};
-	// Helper to update UI notifier element visibility
+	// Helper to update UI notifier element visibility. Pure re-render — the
+	// element and its single emitter subscription are owned by createUINotifier.
 	const updateUINotifier = (hostInstance, value) => {
-		const uiNotifier = hostInstance.uiNotifier;
-		if (uiNotifier) {
-			const valueStr = String(value);
-			const isEnabled = valueStr === "1" || value === true;
-			if (isEnabled) {
-				createUINotifier(hostInstance);
-			} else {
-				uiNotifier.remove();
-			}
+		if (hostInstance.uiNotifier) {
+			renderUINotifierState(hostInstance, value);
 		}
 	};
 	// Store the subscription callback reference so we can unsubscribe later
@@ -2497,6 +2566,10 @@ function createUnifiedButton(options) {
 	const buttonDataSetProperties = {
 		parentItem: options.parentItem || "ERROR",
 		parentHash: options.parentHash || "ERROR",
+		// Optional override: for operations where the write target ($hashID) differs
+		// from the owning entity ($parentHash) — e.g. inputRelabel, where the input
+		// is $hashID and its host is $parentHash.
+		hashID: options.hashID || "",
 		groupHash: options.groupHash || null,
 		control: options.control || null,
 		title: options.title || "ERROR",
@@ -2560,6 +2633,46 @@ function createUnifiedButton(options) {
 			// that duration so its "on" state matches the actual reveal window.
 			if (button.dataset.control === "reveal") {
 				triggerReveal(button);
+				return;
+			}
+			// RELABEL is a prompt-based action. The backend expects the full
+			// semicolon-delimited device string (PARENT_HOSTNAME;DEVICE LABEL;
+			// DEVICE_FULLPATH:DEVICE_TYPE) with the new label spliced into part 1.
+			// dataset.parentHash is the owning host, dataset.hashID is the input.
+			if (button.dataset.control === "inputRelabel") {
+				const inputInstance = window.root.inputs.get(button.dataset.hashID);
+				const keyFull = inputInstance?.keyFull || button.dataset.value || "";
+				const keyParts = keyFull.split(';');
+				const suggested = keyParts[1] || inputInstance?.labelText || "";
+				const newLabel = window.prompt("Rename input device:", suggested);
+				if (newLabel === null || newLabel.trim() === "" || newLabel === suggested) {
+					return; // cancelled or unchanged
+				}
+				// Fallback for inputs whose keyFull never arrived: keep the four
+				// positional fields intact, using the host IP as the hostname part.
+				if (keyParts.length < 2) {
+					keyParts.length = 4;
+					keyParts[0] = inputInstance ? (window.root.hosts.get(inputInstance.hostHash)?.controls?.IP || "unknown") : "unknown";
+					keyParts[2] = "";
+					keyParts[3] = inputInstance?.subType || "net";
+				}
+				keyParts[1] = newLabel.trim();
+				void window.root.controlRequestManager.send({
+					operation: "HOSTCONTROL",
+					parentHash: button.dataset.parentHash,
+					hashID: button.dataset.hashID,
+					parentType: "host",
+					controlKey: "inputRelabel",
+					controlValue: keyParts.join(';'),
+					toggleOn: false
+				}).then(() => {
+					// Optimistic local update; the SSE echo will confirm.
+					if (inputInstance) {
+						inputInstance.keyFull = keyParts.join(';');
+						inputInstance.labelText = newLabel.trim();
+					}
+					button.dataset.value = keyParts.join(';');
+				});
 				return;
 			}
 			// Only toggle if this is a toggle-type button
@@ -2750,15 +2863,21 @@ function createInputElement(inputInstance) {
 		buttonCategory: "INPUT",
 	});
 	if (window.root.globals.lowInformationMode === false) {
-		// Create an input rename button
+		// Create an input relabel button. The backend case is 'inputRelabel' under
+		// type HOST: $hashID is the input, $parentHash is the OWNING HOST, and the
+		// payload is the full semicolon-delimited device string with the new label
+		// spliced in. (This used to be a stub sending controlKey "null-control" and
+		// value "RENAME" with type "LABEL" — which no backend case matches.)
 		const renameButton = createUnifiedButton({
 			parentItem: parentObject,
-			parentHash: inputInstance.parentHash,
+			parentHash: inputInstance.hostHash,
+			hashID: inputInstance.hashID,
 			groupHash: parentHost.controls.GROUP,
 			title: "Rename This Input",
 			dataLabel: "RENAME",
-			operation: "inpuRelabel",
-			value: "RENAME",
+			control: "inputRelabel",
+			operation: "HOSTCONTROL",
+			value: inputInstance.keyFull || "",
 			buttonCategory: "label"
 		});
 		divEntry.appendChild(renameButton);
@@ -2774,7 +2893,9 @@ function createInputElement(inputInstance) {
 	// 	RTSP logo or close equivalent
 	// 	directMode toggle switch, sets backend directmode 0 or 1
 	if (inputInstance.subType === "NDI" || inputInstance.subType === "RTSP") {
-		const directToggle = createToggleBox(parentHost, "directMode", "DIRECT");
+		const directToggle = createToggleBox(inputInstance, "directMode", "DIRECT", {
+			initialValue: inputInstance.direct
+		});
 		directToggle.title = "Toggles direct mode on/off.  If off, this net device will run via an idle UltraGrid Encoder, with a preference for this group.";
 		deviceControlsDiv.appendChild(document.createTextNode(` ${inputInstance.subType}`));
 		deviceControlsDiv.appendChild(directToggle);
@@ -2782,9 +2903,12 @@ function createInputElement(inputInstance) {
 	// TODO Chrome or MiraCast or apple play devices.
 	// 	Enable/Disable toggle + an authentication box that pops up with connecting dev's hostname via SSE
 	// 	to be implemented in backend, but want the control code in place.
+	//  this will require some driver work as there's system-side issues with wireless P2P support
 	if (inputInstance.subType === "chrome" || inputInstance.subType === "miracast" || inputInstance.subType === "appleplay") {
-		// Casting toggle
-		const castingToggle = createToggleBox(parentObject, "casting", "CAST " + inputInstance.subType.toUpperCase());
+		// Casting toggle — INPUTCONTROL keyed to this input
+		const castingToggle = createToggleBox(inputInstance, "casting", "CAST " + inputInstance.subType.toUpperCase(), {
+			initialValue: inputInstance.casting
+		});
 		deviceControlsDiv.appendChild(castingToggle);
 		// Authentication clicker for device pairing
 		// TODO - needs plumbing into an SSE handler to update the label w/ device HostName once it attempts connection.
@@ -2851,11 +2975,14 @@ async function createGroupElement(groupItem) {
 	divEntry.setAttribute("draggable", "true");
 	divEntry.setAttribute("data-hash", groupItem.hashID);
 	hostControlDiv.appendChild(divEntry);
+	// Add the hosts subdivider
+	const hostElementsDiv = document.createElement("div");
+	hostElementsDiv.setAttribute("title", "Hosts in this Group");
+	hostElementsDiv.setAttribute("data-hash", groupItem.hashID);
+	hostElementsDiv.classList.add('host_elements_div');
 	// Add drag events
 	divEntry.addEventListener("dragstart", window.root.dragDropManager.handleDragStart.bind(window.root.dragDropManager));
 	divEntry.addEventListener("dragend", window.root.dragDropManager.handleDragEnd.bind(window.root.dragDropManager));
-	divEntry.addEventListener('dragover', window.root.dragDropManager.handleDragOver.bind(window.root.dragDropManager));
-	divEntry.addEventListener('drop', window.root.dragDropManager.handleDrop.bind(window.root.dragDropManager));
 	// add a silly animation pulse
 	divEntry.classList.add('group-created-animation');
 	// Remove the animation class after the animation completes
@@ -3005,10 +3132,12 @@ async function createGroupElement(groupItem) {
 	groupHeaderDiv.appendChild(groupHeaderControlsDiv);
 	groupHeaderDiv.appendChild(groupStaticsDiv);
 	divEntry.appendChild(groupHeaderDiv);
+	divEntry.appendChild(hostElementsDiv);
 	// Ensure a drop listener exists for the element
 	divEntry.addEventListener('drop', window.root.dragDropManager.handleDrop);
 	divEntry.addEventListener('dragover', window.root.dragDropManager.handleDragOver);
 	groupItem.element = divEntry;
+	groupItem.element.hostElementsDiv = hostElementsDiv;
 }
 
 
@@ -3039,7 +3168,6 @@ async function handlePageLoad() {
 	// refreshes itself via its own local 'activeInputChange' subscription.
 	window.root.activeGroupInputsEmitter.on('groupNeighbors', (changedGroupHash) => {
 		window.root.groups.forEach(group => {
-			// this guard does not appear to fire.  Why?
 			if (group.hashID === changedGroupHash) {
 				console.log("NOOP for own nonlocal input update, hashID:", changedGroupHash);
 				return; // noop for self
@@ -3416,6 +3544,20 @@ async function handleHostEvents(event) {
 	}
 }
 
+// Re-syncs an input's per-input toggle checkboxes from instance state.
+function syncInputToggleState(inputInstance) {
+	if (!inputInstance?.element) return;
+	const isOn = (value) => value === 1 || value === "1" || value === true || value === "true";
+	const directCheckbox = inputInstance.element.querySelector('input.toggle-checkbox[data-control="directMode"]');
+	if (directCheckbox) {
+		directCheckbox.checked = isOn(inputInstance.direct ?? inputInstance.controls?.directMode);
+	}
+	const castingCheckbox = inputInstance.element.querySelector('input.toggle-checkbox[data-control="casting"]');
+	if (castingCheckbox) {
+		castingCheckbox.checked = isOn(inputInstance.casting ?? inputInstance.controls?.casting);
+	}
+}
+
 async function handleInputEvents(event) {
 	// Inputs are created as a subcategory on a host, so they don't get created here.
 	// activations are group level events
@@ -3512,9 +3654,22 @@ async function handleInputEvents(event) {
 			}
 		} else {
 			// Existing input updated - refresh its label text and state
+			const eventKeyParts = (event.key || '').split('/');
+			if (eventKeyParts[2] === "inputs" && eventKeyParts[4] === "control" && eventKeyParts[5]) {
+				const controlName = eventKeyParts[5];
+				inputInstance.controls[controlName] = event.value;
+				if (controlName === "directMode") inputInstance.direct = event.value;
+				if (controlName === "casting") inputInstance.casting = event.value;
+				syncInputToggleState(inputInstance);
+				return;
+			}
 			// Parse the value to extract input details
 			let valuePartsUpdate = (event.value || '').split(';');
 			let labelTextUpdate = valuePartsUpdate[1] || inputInstance.labelText;
+			// Keep the full device string current
+			if (event.value) {
+				inputInstance.keyFull = event.value;
+			}
 			if (labelTextUpdate !== inputInstance.labelText) {
 				inputInstance.labelText = labelTextUpdate;
 				// Update DOM element text if it exists
@@ -3589,12 +3744,6 @@ function handleGlobalsEvents(event) {
 				}
 			});
 			// Re-home any remaining hosts to the SVR primary group.
-			// The backend (wavelet_client_controller.sh) normally moves hosts out of a deleted group
-			// via SSE events that are ordered BEFORE this GROUP-DELETE event on the same stream.  By
-			// the time we get here, any host still referencing this group was never told to move, so
-			// we re-home it locally.  This is a pure DOM/registry move (notifyBackend: false) - the
-			// group is being destroyed, so echoing a HOSTCONTROL "changeGroup" back into it would be
-			// both unnecessary and racy.  If SSE already re-homed every host, this loop is a noop.
 			let primaryGroupHash = null;
 			for (const group of window.root.groups.values()) {
 				if (group.controls.isPrimary || group.controls.isPrimary === "1") {
