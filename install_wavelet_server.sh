@@ -300,6 +300,34 @@ populate_esp(){
 	return 0
 }
 
+scan_external_dns(){
+	# Search the install environment for available external DNS servers
+	if [[ -n "${EXT_DNS:-}" ]]; then
+		echo "	Using EXT_DNS from installer conf: ${EXT_DNS}"
+		return 0;
+	else
+		# Try for quad9
+		local c ok=0
+		for c in 9.9.9.9 1.1.1.1; do
+			if command -v dig >/dev/null 2>&1; then
+				dig "+time=2" "+tries=1" "@${c}" example.com A +short >/dev/null 2>&1 && { ok=1; break; }
+			elif command -v nslookup >/dev/null 2>&1; then
+				nslookup example.com "${c}" >/dev/null 2>&1 && { ok=1; break; }
+			else
+				echo "	 neither dig nor nslookup available; cannot probe, defaulting" >&2
+				ok=1; break
+			fi
+		done
+		if [[ "$ok" == 1 ]]; then
+			EXT_DNS="$c"
+		else
+			EXT_DNS="9.9.9.9"
+			echo "	 WARNING: no probed resolver responded; defaulting to Quad9"
+		fi
+		echo "	 Scanned external DNS for STANDALONE media: ${EXT_DNS}"
+	fi
+}
+
 write_grub_cfg(){
 	# Add a grub cfg to chainload the fedora coreos liveISO partition
 	local live_iso="$1"
@@ -668,7 +696,8 @@ build_image(){
 	# static IP in the live env rather than timing out on DHCP in grub.cfg
 	local live_karg=""
 	if [[ "$DEPLOYMENT_MODE" == "STANDALONE" ]]; then
-		live_karg="ip=192.168.1.32::192.168.1.1:255.255.255.0:svr::none"
+		scan_external_dns
+		live_karg="ip=192.168.1.32::192.168.1.1:255.255.255.0:svr::none:${EXT_DNS} wavelet_ext_dns=${EXT_DNS}"
 	fi
 	write_grub_cfg "$live_img" "gpt3" "$live_karg" || return 1
 	# Overwrite the stub grub.cfg with our custom one.

@@ -248,13 +248,29 @@ configure_ignition(){
 	# Generate wavelet.conf, the core system configuration file.  This is not the same as the installer conf file.
 	# TODO - do we want to calculate the subnet here or just guess?
     # Generate the /etc/wavelet.conf file, this is injected into ignition in all modes.
+    # DNS policy per mode (server DNS always first, once freeIPA/BIND is up):
+    #   STANDALONE: external resolver specified or scanned at image build time
+    #   LAN:        the deployment gateway forwards DNS (or EXT_DNS if configured)
+    #   FULL:       fully offline; server-internal only (EXT_DNS as fallback if configured)
+    # EXT_DNS, when configured, is the global system fallback in every mode.
+    if [[ -z "${EXT_DNS:-}" ]]; then
+        EXT_DNS="$(sed -nE 's/.*[[:space:]]wavelet_ext_dns=([^[:space:]]+).*/\1/p' /proc/cmdline | awk '{print $1}')"
+    fi
+    case "${DEPLOYMENT_MODE:-}" in
+        STANDALONE) : "${SVR_DNS:=${EXT_DNS:-9.9.9.9}}"; RESOLV_FALLBACK="$SVR_DNS"; KARG_DNS="$SVR_DNS";;
+        LAN)        : "${SVR_DNS:=$SVR_GW}";             RESOLV_FALLBACK="${EXT_DNS:-$SVR_GW}";  KARG_DNS="${EXT_DNS:-$SVR_GW}";;
+        FULL)       : "${SVR_DNS:=$SVR_IP}";             RESOLV_FALLBACK="${EXT_DNS:-}";         KARG_DNS="${EXT_DNS:-}";;
+        *)          : "${SVR_DNS:=$SVR_GW}";             RESOLV_FALLBACK="$SVR_GW";  KARG_DNS="${EXT_DNS:-$SVR_GW}";;
+    esac
+    echo "	DNS policy (${DEPLOYMENT_MODE}): SVR_DNS=$SVR_DNS fallback='${RESOLV_FALLBACK:-none}'"
     echo "	Generating wavelet.conf for server.."
 	cat > "$scratchDir/wavelet.conf" <<-EOF
 		DOMAIN=$DOMAIN
 		SVR_IP=$SVR_IP
 		SVR_GW=$SVR_GW
 		# DNS is updated during install_hardening.sh, where the domain controller is spun up.
-		SVR_DNS=${SVR_DNS:-$SVR_GW}
+		SVR_DNS=$SVR_DNS
+		EXT_DNS=${EXT_DNS:-}
 		SVR_HOSTNAME=svr.$DOMAIN
 		TIME_ZONE=America/New_York
 		DEVELOPER_MODE=$DEVELOPER_MODE
@@ -278,7 +294,10 @@ configure_ignition(){
 		DEPLOYMENT_MODE=$DEPLOYMENT_MODE
 	EOF
 	echo "	Generating wavelet_keys.csv.."
-	resolvContent="nameserver ${SVR_IP}\\nameserver ${SVR_GW}\\nameserver 9.9.9.9"
+	resolvContent="nameserver ${SVR_IP}"
+	if [[ -n "$RESOLV_FALLBACK" ]]; then
+		resolvContent+="\\nameserver ${RESOLV_FALLBACK}"
+	fi
 	# Build WiFi entries only if WiFi mode is enabled
 	wifiEntries=""
 	if [[ "${ENABLE_WIFI:-0}" == "1" ]]; then
@@ -322,7 +341,11 @@ configure_ignition(){
 	subnet="${SUBNET:-255.255.255.0}"
 	# The ignition template bakes in kargs for faster booting
 	# These need to be replaced by automated_coreos_deployment.sh
-	local new_karg="ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none rd.net.timeout.carrier=3000 rd.net.timeout.ifup=5"
+	local karg_dns_field=""
+	if [[ -n "$KARG_DNS" ]]; then
+		karg_dns_field=":${KARG_DNS}"
+	fi
+	local new_karg="ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none${karg_dns_field} rd.net.timeout.carrier=3000 rd.net.timeout.ifup=5"
 	echo "	Applying kernel args: ${new_karg}"
 	sed -i -E "s|ip=192\\.168\\.1\\.32::192\\.168\\.1\\.1:255\\.255\\.255\\.0:[^ ]*::none|${new_karg}|g" ${INPUTFILES}
 	# Transpile ONLY the server template to ignition.

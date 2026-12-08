@@ -134,15 +134,26 @@ dns=none" > "/etc/NetworkManager/conf.d/dns.conf"
 	systemctl restart NetworkManager
 	sleep 3
 	rm -rf "/etc/resolv.conf"
-	# Note this is an append operation!
+	# freeIPA is authoritative by design is the ONLY resolver here.
 	cat >> "/etc/resolv.conf" <<-EOF
 		nameserver $IPAServerHostIP
-		nameserver $gateway
-		nameserver 9.9.9.9
 		search $DOMAIN
 		options timeout:2 attempts:3
 	EOF
 	echo "  	DNS Reconfigured.." >> "$logName"
+}
+
+strip_dns_karg(){
+	# Remove the early-boot dns field from the ip= karg
+	local ip_karg clean_karg fields
+	ip_karg="$(rpm-ostree kargs 2>/dev/null | tr ' ' '\n' | grep -E '^ip=' | head -n1)"
+	[[ -z "$ip_karg" ]] && return 0
+	fields="$(awk -F: '{print NF}' <<<"$ip_karg")"
+	# only trim if a dns field exists
+	(( fields <= 7 )) && return 0
+	clean_karg="$(awk -F: '{o=$1; for(i=2;i<=7&&i<NF;i++) o=o":"$i; print o}' <<<"$ip_karg")"
+	echo "	Stripping dns field from ip= karg: ${ip_karg} -> ${clean_karg}" >> "$logName"
+	rpm-ostree kargs --delete "$ip_karg" --append "$clean_karg" >> "$logName" 2>&1
 }
 
 configure_dhcp(){
@@ -400,6 +411,11 @@ configure_idm(){
 
 	# Reconfigure DNS to use our FreeIPA server
 	reconfigure_dns
+	# named forwards external lookups to EXT_DNS
+	forwarder_opt="--forwarder=${EXT_DNS:-$gateway}"
+	[[ -z "${EXT_DNS:-$gateway}" ]] && forwarder_opt="--auto-forwarder"
+	# Drop the early-boot dns field from the ip= karg now that IPA owns resolution
+	strip_dns_karg
 
 	# Sanitize target directories and old containers
 	rm -rf "/var/freeipa-data"
@@ -414,7 +430,7 @@ configure_idm(){
 --admin-password=${administratorPassword}
 --ntp-pool=3.us.pool.ntp.org 
 --setup-dns 
---auto-forwarder
+${forwarder_opt}
 --auto-reverse
 --allow-zone-overlap
 --no-hbac-allow 
