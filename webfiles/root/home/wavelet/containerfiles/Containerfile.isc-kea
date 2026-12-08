@@ -1,7 +1,7 @@
 # ISC-Kea DHCP server + TFTP
 # Containerized because of ISC's unfortunate choice of default paths
 # This prevents rpm-ostree from installing script hooks.
-FROM fedora:latest
+FROM quay.io/fedora/fedora:latest
 
 ENV ETCD_VER=v3.7.2
 

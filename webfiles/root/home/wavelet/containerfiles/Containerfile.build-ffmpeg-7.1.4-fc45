@@ -19,7 +19,7 @@
 # for the monitoring points.  7.1.x remains pinned until NDI ships a
 # compatible SDK release.
 
-FROM fedora:45
+FROM quay.io/fedora/fedora:45
 
 ARG FFMPEG_VERSION=7.1.4
 ARG FFMPEG_BUILD_OPTIONS="--with svtav1 --with vmaf"

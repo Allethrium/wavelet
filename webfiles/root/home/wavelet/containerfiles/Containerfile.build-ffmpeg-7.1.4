@@ -11,7 +11,7 @@
 #   --without vaapi   --without vdpau   --without vpx
 #   --without opus    --without jxl     --without zimg
 
-FROM fedora:44
+FROM quay.io/fedora/fedora:44
 
 ARG FFMPEG_VERSION=7.1.4
 ARG FFMPEG_BUILD_OPTIONS="--with svtav1 --with vmaf"

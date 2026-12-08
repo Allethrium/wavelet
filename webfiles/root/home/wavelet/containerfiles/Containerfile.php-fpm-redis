@@ -3,7 +3,7 @@
 # Note the container is designed to run in the http-php pod with appropriate volume mounts
 # Without these, the watch and core_processor will be unable to start
 
-FROM php:8.2-fpm
+FROM docker.io/library/php:8.2-fpm
 
 # Build toolchain (PIE needs phpize, autoconf, gcc, make, etc.) plus redis build deps (libssl-dev)
 RUN apt-get update && apt-get install -y --no-install-recommends \
