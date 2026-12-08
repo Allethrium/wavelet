@@ -249,7 +249,6 @@ populate_conf(){
 	mcopy -i "$conf_img" -s "./ignition_files/ignition_server.yml" ::/
 	mcopy -i "$conf_img" -s "./ignition_files/ignition_decoder.yml" ::/
 	mcopy -i "$conf_img" -s "./ignition_files/automated_client_installer.yml" ::/
-	mcopy -i "$conf_img" -s "./ignition_files/automated_coreos_deployment.sh" ::/bin/
 	mcopy -i "$conf_img" -s "./ignition_files/wavelet_install_packages.sh" ::/bin/
 	# Copies in the transpiled coreos installer from earlier
 	mcopy -i "$conf_img" -s "./ignition_files/installer.ign" ::/bin/

@@ -169,9 +169,6 @@ configure_ignition(){
 	# Most of this formerly lived in install_wavelet_server.sh, and customizes the ignition files.
 	local startDir; startDir="$(pwd)"
 	scratchDir="$(mktemp -d)"
-	# All customization happens inside the scratch dir so that relative `local:`
-	# references resolve against --files-dir when butane transpiles below.
-	# We record the starting dir so we can restore the CWD when done (deterministic).
 	cd "$scratchDir" || { echo -e "${RED}ERROR: could not enter scratch dir $scratchDir.${NC}" >&2; exit 1; }
 	# Copy the base templates and their supporting `local:` files from the conf partition.
 	echo -e "\n	Copying base ignition files for customization.."
@@ -183,7 +180,6 @@ configure_ignition(){
 	)
 	local bin_files=(
     	bin/wavelet_install_packages.sh
-   		bin/automated_coreos_deployment.sh
 	)
 	for f in "${conf_files[@]}"; do
 		if [[ -f "/mnt/conf/$f" ]]; then
@@ -195,12 +191,10 @@ configure_ignition(){
 			cp "/mnt/conf/$f" "$scratchDir/${f#bin/*}"
 		fi
 	done
+	# Copy automated_coreos_deployment.sh to the scratchdir
+	cp "/usr/local/bin/automated_coreos_deployment.sh" "$scratchDir/automated_coreos_deployment.sh"
 	cp "/mnt/conf/ignition_decoder.yml" "$scratchDir/decoder_custom.yml"
 	# Use absolute paths so the deployment-mode functions are independent of CWD.
-	# server_custom.yml is the working file that gets transpiled below.  It is
-	# seeded from the ignition_server.yml template for STANDALONE/LAN, but
-	# full_deployment replaces it wholesale with server_full.yml, so we seed it
-	# per-mode below rather than unconditionally.
 	INPUTFILES="$scratchDir/server_custom.yml $scratchDir/decoder_custom.yml"
     # Here, we properly configure the server_custom.yml ignition file with our conf settings.
 	case $DEPLOYMENT_MODE in
@@ -326,9 +320,11 @@ configure_ignition(){
 		dir,/var/lib/systemd/linger/wavelet-root,0755,,root,root,
 	EOF
 	subnet="${SUBNET:-255.255.255.0}"
-	echo "	Applying kernel args: ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none"
-	sed -i "s|ip=192.168.1.32::192.168.1.1:255.255.255.0::none|ip=${SVR_IP}::${SVR_GW}:${subnet}::none rd.net.timeout.carrier=3000 rd.net.timeout.ifup=5|g" ${INPUTFILES}
-	sed -i "s|hostname=svr.wavelet.allethrium|hostname=svr.${DOMAIN:-wavelet.allethrium}|g" ${INPUTFILES}
+	# The ignition template bakes in kargs for faster booting
+	# These need to be replaced by automated_coreos_deployment.sh
+	local new_karg="ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none rd.net.timeout.carrier=3000 rd.net.timeout.ifup=5"
+	echo "	Applying kernel args: ${new_karg}"
+	sed -i -E "s|ip=192\\.168\\.1\\.32::192\\.168\\.1\\.1:255\\.255\\.255\\.0:[^ ]*::none|${new_karg}|g" ${INPUTFILES}
 	# Transpile ONLY the server template to ignition.
 	echo "	Transpiling server_custom.yml to ignition with butane.."
 	/mnt/conf/bin/butane --pretty --files-dir "$scratchDir" server_custom.yml --output "$scratchDir/server.ign" \
@@ -420,14 +416,16 @@ generate_user_yaml(){
 
 
 standalone_deployment(){
-	# Standalone: the server will download everything from the internet in the next stage
+	# The server will download everything from the internet in the next stage.
 	echo "	STANDALONE deployment mode selected."
+	local gh_branch="master"
+	[[ "${DEVELOPER_MODE:-0}" == "1" ]] && gh_branch="armelvil-working"
+	echo "	Standalone wavelet tarball source: ${gh_branch} branch tarball (no formal release yet)"
+	sed -i "s|https://github.com/Allethrium/wavelet/archive/refs/heads/master.tar.gz|https://github.com/Allethrium/wavelet/archive/refs/heads/${gh_branch}.tar.gz|g" $INPUTFILES
 }
 
 lan_deployment(){
-	# inject CA for LAN httpd/registry into server ignition.
-	# The CA lives on the conf partition (as ca.crt) and was copied into the
-	# scratch dir by configure_ignition; it is referenced by the `local:` args.
+	# Inject CA for LAN httpd/registry into server ignition.
 	if [[ -f "$scratchDir/ca.crt" ]]; then
 		# Compute SHA256 hash of the CA certificate for the ignition verification block.
 		caHash="sha256-$(sha256sum "$scratchDir/ca.crt" | cut -d' ' -f1)"
@@ -449,11 +447,7 @@ lan_deployment(){
 }
 
 full_deployment(){
-    # Full (offline) deployment.  We are already running in the preboot/live
-    # environment, so there is no ISO to customize - we just wire the offline
-    # loader configuration into the ignition YAML and the normal
-    # `coreos-installer install --ignition=` path below performs the install.
-    # The server_full.yml template is the offline variant of ignition_server.yml.
+    # Full (offline) deployment.  Wire the offline loader configuration into the ignition YAML
     echo "	Generating full-mode ignition.."
     # Copy the full-mode template over the server template; its contents already
     # point at the offline tarball and CA rather than remote URLs.
@@ -521,8 +515,6 @@ for i in "$@"; do
 		case "$i" in
 			client)
 				# For a normal client spinup, we are called with "client" arg, and run here.
-				# The compiled decoder.ign was already fetched by automated_client_installer.yml
-				# (from the server's ignition dir) to /home/decoder.ign during this live boot.
 				ignition_file="/home/decoder.ign"
 				install_operatingSystem
 				;;
