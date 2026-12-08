@@ -13,7 +13,7 @@ build_containerfile(){
 	# We limit to Fedora 42 as there is a bug with Freeradius and OpenSSL on the latest version 43.
 	containerFile="/var/home/wavelet-root/config/Containerfile.radius"
 	cat > "$containerFile" << EOF
-FROM fedora:latest
+FROM quay.io/fedora/fedora:latest
 RUN rm -rf /etc/yum.repos.d/fedora-cisco-openh264.repo && \
 	dnf -y update && \
 	dnf install -y radiusd && \

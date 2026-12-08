@@ -116,7 +116,7 @@ generate_tftpboot() {
 		return $?
 	else
 		echo "	Building tftpboot container image and executing.."
-		if podman build --tag localhost/tftpboot -f /var/home/wavelet/containerfiles/Containerfile.tftpboot; then
+		if podman build --tag localhost/tftpboot -f /var/home/wavelet/containerfiles/Containerfile.tftpboot "/var/home/wavelet/containerfiles"; then
 			podman run --privileged --security-opt label=disable -v /var/lib:/tmp/ "localhost/tftpboot"
 			return 0
 		else
@@ -228,13 +228,32 @@ verify_coreos_signatures() {
 }
 
 resolve_coreos_installer_image(){
-	# Pick a resolvable coreos-installer image
+	# Pick a resolvable coreos-installer image.
+	# Branch strictly on DEPLOYMENT_MODE: confs like wavelet_homelab.conf set
+	# DEPLOYMENT_REGISTRY/DEPLOYMENT_IP even in STANDALONE mode, and inferring
+	# LAN from those fields sends us hunting for a deployment server that isn't there.
+	local candidates=()
 	if [[ "${DEPLOYMENT_MODE:-}" == "FULL" ]]; then
 		candidates+=("localhost/coreos-installer:latest")
-	elif [[ -n "${DEPLOYMENT_REGISTRY:-}" || "${DEPLOYMENT_MODE:-}" == "LAN" ]]; then
+	elif [[ "${DEPLOYMENT_MODE:-}" == "LAN" ]]; then
 		# LAN: the deployment registry is reachable via DEPLOYMENT_IP mapping
 		[[ -n "${DEPLOYMENT_REGISTRY:-}" ]] && candidates+=("${DEPLOYMENT_REGISTRY}/coreos-installer:latest")
 		candidates+=("$(hostname):5000/coreos-installer:latest")
+	else
+		# STANDALONE (and unset): pull_registry_images staged the installer image
+		# in local storage as quay.io/coreos/coreos-installer:release.  Expose it
+		# under localhost/coreos-installer:latest so we never depend on DNS or
+		# registry reachability to run the installer.
+		local src
+		for src in "quay.io/coreos/coreos-installer:release" \
+			"$(hostname):5000/coreos-installer:release" \
+			"${SVR_IP:-}:5000/coreos-installer:release"; do
+			[[ -n "$src" && "$src" != ":5000/coreos-installer:release" ]] || continue
+			if podman image exists "$src"; then
+				podman tag "$src" "localhost/coreos-installer:latest" 2>/dev/null
+				break
+			fi
+		done
 	fi
 	candidates+=("$(hostname -f 2>/dev/null)/coreos-installer:latest" "localhost/coreos-installer:latest")
 	local ref
@@ -295,10 +314,11 @@ pull_coreos_files() {
 		# read it (the offline media is mounted read-only).
 		iso_path="$dir/$(basename "$iso")"
 		cp "$iso" "$iso_path"
-	elif [[ "$DEPLOYMENT_MODE" == "LAN" || -n "$DEPLOYMENT_REGISTRY" || -n "$DEPLOYMENT_IP" ]]; then
+	elif [[ "$DEPLOYMENT_MODE" == "LAN" ]]; then
 		# We are running a deployment from a deployment server, build_registry.sh stages the
 		# ISO into the httpd www root, so we only ever fetch that one file.
-		# Never fall through to the internet in LAN mode
+		# Never fall through to the internet in LAN mode.  Mode-only check:
+		# homelab confs set DEPLOYMENT_IP/DEPLOYMENT_REGISTRY even in STANDALONE.
 		if [[ -z "$DEPLOYMENT_IP" ]]; then
 			echo "  ERR: LAN deployment mode set but DEPLOYMENT_IP is not defined in wavelet.conf!"
 			echo "  ERR: Cannot fetch CoreOS ISO without the LAN httpd server. Aborting."

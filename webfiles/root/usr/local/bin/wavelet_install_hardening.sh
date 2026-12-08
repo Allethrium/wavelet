@@ -754,6 +754,11 @@ configure_registry_sp(){
 	# Reconfigure the registry systemd unit to look for the httpd certificates
 	# This amounts to mounting the pki volumes in the systemd unit and adding REGISTRY_HTTP_TLS_CERTIFICATE
 	# along with REGISTRY_HTTP_TLS_KEY environment args to the quadlet.
+	local currentRegistryImage
+	currentRegistryImage="$(sed -n 's/^[[:space:]]*Image=//p' /etc/containers/systemd/registry.container 2>/dev/null | tail -n1)"
+	if [[ -z "$currentRegistryImage" ]]; then
+		currentRegistryImage="localhost/registry:latest"
+	fi
 	cat > "/etc/containers/systemd/registry.container" <<-EOF
 		[Unit]
 		Description=Wavelet container registry
@@ -762,7 +767,7 @@ configure_registry_sp(){
 
 		[Container]
 		ContainerName=registry
-		Image=registry
+		Image=$currentRegistryImage
 		AutoUpdate=local
 		Network=host
 		Volume=/var/containers/registry:/var/lib/registry/:z
