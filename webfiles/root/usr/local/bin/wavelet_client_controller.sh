@@ -910,6 +910,8 @@ event_group_set_codec(){
 	#	strip anything after the semicolon delimiter, this is our codec command
 	codecCmd="${etcdValue%%;*}"
 	controlPortCmd="compress $codecCmd"; netCat "6162" "$controlPortCmd"
+	KEYNAME="/UI/GLOBALS/CODECS/$codecCmd"; read_etcd_global
+	KEYVALUE="$printvalue"; updatelocalConfig "codecCmdline"
 	# here we'd check for video output and if something went wrong, we should restart our encoder process to self-heal.
 }
 event_set_directMode(){
