@@ -723,6 +723,8 @@ event_group_set_video_source() {
 	local KEYNAME; local KEYVALUE; local groupHash; local hostSourceData; local hostSourceKey
 	groupHash="${etcdKey#/UI/GROUPS/}"
 	groupHash="${groupHash%%/*}"
+	# Source change resets any indirect encoder claim from the previous source
+	KEYNAME="/UI/GROUPS/$groupHash/control/indirectSourceOwner"; delete_etcd_key_global &
 	get_hosts_in_group
 	echo "	Hosts in group (hash value):"
 	for h in "${hostsInGroup[@]}"; do
