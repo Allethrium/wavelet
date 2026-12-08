@@ -398,6 +398,9 @@ setup_registry_quadlet(){
 		registryImage="localhost/registry:latest"
 	elif [[ "$externalReg" == "1" ]]; then
 		registryImage="${oci_registry}/registry:latest"
+	else
+		# STANDALONE mode
+		podman pull docker.io/library/registry:latest
 	fi
 	cat > "/etc/containers/systemd/registry.container" <<-EOF
 		[Unit]
@@ -444,60 +447,69 @@ setup_registry_quadlet(){
 }
 
 check_registry(){
-	# Do we have an external registry or no?
-	# DEPLOYMENT_REGISTRY should be defined in the conf file
-	# DEPLOYMENT_IP may be used as a backup
-	# FULL_ISO install: media images are already podman-loaded locally by full_iso_mode()
-	if [[ "${FULL_ISO_ACTIVE:-0}" == "1" ]]; then
-		echo "	FULL_ISO install: images loaded from install media, local-only registry."
-		# setup_registry_quadlet will reference localhost/registry:latest; fail
-		# here with a clear message rather than letting the quadlet fail opaque.
-		if ! podman image exists "localhost/registry:latest"; then
-			echo "	ERROR: registry image (localhost/registry:latest) not in local storage!"
+	# Branch directly on the deployment mode:
+	#   FULL       - images are already podman-loaded locally by full_iso_mode()
+	#   STANDALONE - no deployment registry exists; pull from the internet
+	#   LAN        - pull from the deployment registry at DEPLOYMENT_IP
+	case "${DEPLOYMENT_MODE:-}" in
+		FULL)
+			echo "	FULL_ISO install: images loaded from install media, local-only registry."
+			# setup_registry_quadlet will reference localhost/registry:latest
+			if ! podman image exists "localhost/registry:latest"; then
+				echo "	ERROR: registry image (localhost/registry:latest) not in local storage!"
+				return 1
+			fi
+			oci_registry="svr.$DOMAIN"
+			externalReg=0
+			;;
+		STANDALONE)
+			echo "	Standalone deployment: no deployment registry, pulling from the internet."
+			oci_registry="svr.$DOMAIN"
+			externalReg=0
+			if ! podman pull "docker.io/library/registry"; then
+				echo "	ERROR: failed to pull registry image from docker.io!"
+				return 1
+			fi
+			# setup_registry_quadlet references localhost/registry:latest
+			podman tag "docker.io/library/registry:latest" "localhost/registry:latest" 2>/dev/null || true
+			echo "Registry IP and server IP match, generating OCI images locally, oci_registry set to: $oci_registry"
+			echo "Container images will be pulled from internet."
+			count=0
+			# Export implied in build function
+			build_container_image "coreos_overlay_client${OVERLAY_SUFFIX}" "Containerfile.coreos.overlay.client"
+			build_container_image "coreos_overlay_server${OVERLAY_SUFFIX}" "Containerfile.coreos.overlay.server"
+			;;
+		LAN)
+			echo "	Deployment server is defined in wavelet.conf, utilizing external registry.."
+			# Define the LAN registry conf
+			cat > "/etc/containers/registries.conf.d/11-lan.conf" <<-EOF
+				[[registry]]
+				prefix = "lan.$DOMAIN"
+				location = "${DEPLOYMENT_IP}:5000"
+				insecure = false
+			EOF
+			# The server registry is "temporarily" insecure as it only works locally
+			cat > "/etc/containers/registries.conf.d/10-wavelet.conf" <<-EOF
+				[[registry]]
+				prefix = "svr.$DOMAIN"
+				location = "$(hostname):5000"
+				insecure = true
+			EOF
+			oci_registry="lan.$DOMAIN"
+			externalReg=1
+			if ! podman pull "$oci_registry/registry"; then
+				echo "	ERROR: failed to pull registry image from $oci_registry!"
+				return 1
+			fi
+			echo "Pulling OCI client image from external registry to local registry, oci_registry set to: $oci_registry"
+			echo "Container images will be pulled from external registry"
+			;;
+		*)
+			echo "	ERROR: DEPLOYMENT_MODE is unset or unknown ('${DEPLOYMENT_MODE:-}'); cannot determine registry path!"
 			return 1
-		fi
-		oci_registry="svr.$DOMAIN"
-		externalReg=0
-		return 0
-	fi
-	if [[ -z "$DEPLOYMENT_IP" ]]; then
-		echo "	Registry IP not set in config file, this is a local-only deployment."
-		oci_registry="svr.$DOMAIN"
-		externalReg=0
-		if ! podman pull "docker.io/library/registry"; then
-			echo "	ERROR: failed to pull registry image from docker.io!"
-			return 1
-		fi
-		# setup_registry_quadlet references localhost/registry:latest
-		podman tag "docker.io/library/registry:latest" "localhost/registry:latest" 2>/dev/null || true
-		echo "Registry IP and server IP match, generating OCI images locally, oci_registry set to: $oci_registry"
-		echo "Container images will be pulled from internet."
-		count=0
-		# Export implied in build function
-		build_container_image "coreos_overlay_client${OVERLAY_SUFFIX}" "Containerfile.coreos.overlay.client"
-		build_container_image "coreos_overlay_server${OVERLAY_SUFFIX}" "Containerfile.coreos.overlay.server"
-	else
-		echo "Deployment server is defined in wavelet.conf, utilizing external registry.."
-		# Define the LAN registry conf
-		cat > "/etc/containers/registries.conf.d/11-lan.conf" <<-EOF
-			[[registry]]
-			prefix = "lan.$DOMAIN"
-			location = "${DEPLOYMENT_IP}:5000"
-			insecure = false
-		EOF
-		# The server registry is "temporarily" insecure as it only works locally
-		cat > "/etc/containers/registries.conf.d/10-wavelet.conf" <<-EOF
-			[[registry]]
-			prefix = "svr.$DOMAIN"
-			location = "$(hostname):5000"
-			insecure = true
-		EOF
-		oci_registry="lan.$DOMAIN"
-		externalReg=1
-		podman pull "$oci_registry/registry"
-		echo "Pulling OCI client image from external registry to local registry, oci_registry set to: $oci_registry"
-		echo "Container images will be pulled from external registry"
-	fi
+			;;
+	esac
+	return 0
 }
 
 sync_registry_image(){
