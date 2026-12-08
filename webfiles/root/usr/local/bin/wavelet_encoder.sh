@@ -41,12 +41,15 @@ test_newDevice(){
 		local unitContents
 		unitContents="$(cat /var/home/wavelet/.config/systemd/user/UltraGrid.Encoder.service)"
 		local devicesMatching=true lineVar
+		# Pad with spaces so -t /dev/video1 can't match inside -t /dev/video10
+		local paddedUnitContents=" $unitContents "
 		while read -r line; do
 			[[ -z "$line" ]] && continue
 			lineVar="${line#*-t}"
 			lineVar="${lineVar% ,*}"
 			lineVar="${lineVar# }"
-			if [[ "$unitContents" != *"-t $lineVar"* ]]; then
+			[[ -z "$lineVar" ]] && continue
+			if [[ "$paddedUnitContents" != *" -t $lineVar "* ]]; then
 				devicesMatching=false
 				break
 			fi
@@ -93,7 +96,8 @@ generate_local_args(){
 		# Increment index by N devices present in the local inputs array
 		echo "		${#localInputs[@]} device(s) in array.."
 		# Note that here we are appending entries to deviceMapFile!
-		mapfile -d '' sortedLocalDevices < <(printf '%s\0' "${!localInputDevices[@]}" | sort -z)
+		# Numeric sort so channel order matches -t UG order
+		mapfile -d '' sortedLocalDevices < <(printf '%s\0' "${!localInputDevices[@]}" | sort -z -n)
 		local newEntries=()
 		for i in "${sortedLocalDevices[@]}"; do
 			mapEntry="$i,${localInputDevices[$i]},${hostNameSys}"
