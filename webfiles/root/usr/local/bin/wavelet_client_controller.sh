@@ -1166,16 +1166,7 @@ run_encoder(){
 			echo "	Checking for indirect NET devices in this group.."
 			check_DirectMode
 		else
-			# TODO - issues with this implementation;
-			# multiple NDI devices in the same group?
-			KEYNAME="/HOSTS/$hostNameSys/netDevice"; read_etcd_global
-			if [[ -n "$printvalue" ]]; then
-				echo "	Detected a network indirect key on this system, verifying.."
-				# TODO - verify the device is current, if not; delete the key.
-			else
-				# delete the key
-				delete_etcd_key_global
-			fi
+			claim_indirect_source
 		fi
 	else
 		echo "	The requested input device is present on this client, running encoder."
@@ -1227,6 +1218,84 @@ check_DirectMode() {
 		#	KEYNAME="/HOSTS/$host/netDevice"; KEYVALUE="$netDevGroup"; write_etcd_global &
 		# done
 	fi
+}
+
+claim_indirect_source(){
+	# Client-side counterpart to check_DirectMode
+	# the best-scoring idle encoder in the group claims an indirect netdev.
+	if [[ -z "${_inputDeviceMap[$etcdValue]:-}" ]]; then
+		echo "	Input device $etcdValue not found in cache."
+		exit 0
+	fi
+	local hostKey="${_inputDeviceMap[$etcdValue]}"
+	KEYNAME="$hostKey"; read_etcd_global; hostSourceData="$printvalue"
+	if [[ "$hostSourceData" != *"NDI"* ]] && [[ "$hostSourceData" != *"RTSP"* ]]; then
+		echo "	Input device $etcdValue is not a network device (type: $hostSourceData). Skipping."
+		exit 0
+	fi
+	local hostHash="${hostKey#/UI/HOSTS/}"
+	hostHash="${hostHash%%/*}"
+	local targetHostName="${_hostNameMap[$hostHash]:-}"
+	if [[ -z "$targetHostName" ]]; then
+		echo "	Hostname not found for host hash $hostHash."
+		exit 0
+	fi
+	# Direct mode means subscribers bypass UG entirely, no encoder belongs in the loop
+	KEYNAME="/HOSTS/$targetHostName/control/directMode"; read_etcd_global
+	if [[ "$printvalue" == 1 ]]; then
+		echo "	Source is in direct mode, no encoder claim needed."
+		exit 0
+	fi
+	# Self-report iso-core score so peers can compare
+	local isoCpu; isoCpu="$(sed -n 's/^ISOLATED_CPU=//p' /etc/wavelet.conf | tr -d '\"')"
+	KEYNAME="/HOSTS/$hostNameSys/control/encoderScore"; KEYVALUE="${isoCpu:-0}"; write_etcd_global &
+	get_hosts_in_group
+	local candidate peerName peerScore bestName="" bestScore=-1
+	for candidate in "${hostsInGroup[@]}"; do
+		peerName="${_hostNameMap[$candidate]:-}"
+		[[ -z "$peerName" ]] && continue
+		KEYNAME="/HOSTS/$peerName/control/type"; read_etcd_global
+		if [[ "$printvalue" != enc* && "$printvalue" != svr* ]]; then
+			continue
+		fi
+		if [[ "$peerName" == "$hostNameSys" ]]; then
+			peerScore="${isoCpu:-0}"
+		else
+			KEYNAME="/HOSTS/$peerName/control/encoderScore"; read_etcd_global
+			peerScore="${printvalue:-0}"
+		fi
+		# Clients need >= 4 iso-cores; the server is always eligible as the fallback encoder
+		if [[ "$peerName" == *"svr"* ]] || (( peerScore >= 4 )); then
+			if (( peerScore > bestScore )) || [[ "$peerScore" == "$bestScore" && "$peerName" < "$bestName" ]]; then
+				bestName="$peerName"; bestScore="$peerScore"
+			fi
+		fi
+	done
+	if [[ "$bestName" != "$hostNameSys" ]]; then
+		echo "	Indirect source expected to be claimed by $bestName (score $bestScore), standing down."
+		exit 0
+	fi
+	# Idle gate: an encoder already streaming should skip
+	if systemctl --user is-active --quiet UltraGrid.Encoder.service; then
+		echo "	Local encoder is busy, standing down."
+		exit 0
+	fi
+	local claimKey="/UI/GROUPS/$groupHash/control/indirectSourceOwner"
+	KEYDATA="mod(\"$claimKey\") = \"0\"
+
+put \"$claimKey\" \"$hostNameSys\"
+
+"
+	write_etcd_txn
+	KEYNAME="$claimKey"; read_etcd_global
+	if [[ "$printvalue" != "$hostNameSys" ]]; then
+		echo "	Client: $printvalue claimed indirect stream, skipping."
+		exit 0
+	fi
+	KEYNAME="/HOSTS/$targetHostName/uv_encode_cmd/inputStream"; read_etcd_global
+	echo "	Claimed indirect source on $targetHostName, launching encoder ingest."
+	"$WAVELET_ENCODER_MOD" "inputHash=$etcdValue" "groupHash=$groupHash" "netDevIngest=$printvalue" &
+	exit 0
 }
 
 check_reflector_subscription(){
