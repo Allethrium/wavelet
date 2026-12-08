@@ -145,8 +145,12 @@ generate_local_args(){
 	echo -e "	Generated switcher device list for all local input devices is:\n${sortedLocalDevices[*]}"
 	echo -e "	Generated command line input into etcd is:\n		$commandLine\n		Converting to base64 and injecting to etcd.."
 	# Read the encoder selection, then pull the correct encoder cmdline
-	KEYNAME="/UI/GROUPS/$groupHash/control/activeCodec"; read_etcd_global
-	KEYNAME="/UI/GLOBALS/CODECS/$printvalue"; read_etcd_global
+	if [[ -n "${codecCmdline:-}" ]]; then
+		printvalue="$codecCmdline"
+	else
+		KEYNAME="/UI/GROUPS/$groupHash/control/activeCodec"; read_etcd_global
+		KEYNAME="/UI/GLOBALS/CODECS/$printvalue"; read_etcd_global
+	fi
 	if [[ -z "$printvalue" ]]; then
 		echo "	ERR: unable to lookup encoder settings from selection in $groupHash/control/activeCodec"
 		echo "	Defaulting to libaom-av1."
@@ -171,8 +175,12 @@ generate_systemd_unit(){
 	# For Audio we will select pipewire here as it seems to do a decent job of finding the current device or providing a null if none.
 	audiovar="-s pipewire"
 	# If we are running an encoder, we are now (by default) running a reflector also.
-	KEYNAME="/HOSTS/$hostNameSys/control/IP"; read_etcd_global
-	destinationipv4="$printvalue"
+	if [[ -n "${HOST_IP:-}" ]]; then
+		destinationipv4="$HOST_IP"
+	else
+		KEYNAME="/HOSTS/$hostNameSys/control/IP"; read_etcd_global
+		destinationipv4="$printvalue"
+	fi
 	# N.B This isn't the same as ethernet MTU.
 	# Revert this from 9000->1500 as an MTU of 9000 seems to be breaking now.
 	UGMTU="1500"
@@ -294,8 +302,12 @@ set_channelIndex(){
 	if [[ "$requestedInputHash" =~ ^[0-2]$ ]]; then
 		echo "	Skipping static input processing.."
 	else
-		local devicePath
-		KEYNAME="/HOSTS/$hostNameSys/inputs/devpath_lookup/$requestedInputHash"; read_etcd_global
+		if [[ -n "$devicePath" ]]; then
+			# This should be populated from the controller call site
+			printvalue="$devicePath"
+		else
+			KEYNAME="/HOSTS/$hostNameSys/inputs/devpath_lookup/$requestedInputHash"; read_etcd_global
+		fi
 #	    echo "	Device path lookup result for $requestedInputHash is: $printvalue"
 		if [[ -z "$printvalue" ]]; then
 			echo "	Device path lookup failure! Continue to fallback for net device.."
@@ -410,6 +422,7 @@ hostNameSys="$(hostname)"
 requestedInputHash=""
 groupHash=""
 networkDeviceInput=""
+devicePath=""
 
 for i in "$@"; do
 	case "$i" in
@@ -419,6 +432,9 @@ for i in "$@"; do
 				echo "	Error:  Input hash value required"
 				exit 0
 			fi
+			;;
+		*devicePath=*)
+			devicePath="${i#*=}"
 			;;
 		*groupHash=*)
 			groupHash="${i#*=}";

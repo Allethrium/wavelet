@@ -1182,7 +1182,11 @@ run_encoder(){
     	# UltraGrid reflector systemd unit launched from this service
         systemctl --user enable wavelet_reflector.service --now
     fi
-	"$WAVELET_ENCODER_MOD" "inputHash=$etcdValue" "groupHash=$GROUP_HASH" "netDevIngest=$1" &
+	# Pre-resolve the requested input device path so the encoder doesn't read etcd at launch
+	local devicePathValue=""
+	KEYNAME="/HOSTS/$hostNameSys/inputs/devpath_lookup/$etcdValue"; read_etcd_global
+	[[ -n "$printvalue" ]] && devicePathValue="$printvalue"
+	"$WAVELET_ENCODER_MOD" "inputHash=$etcdValue" "groupHash=$GROUP_HASH" "netDevIngest=$1" "devicePath=$devicePathValue" &
 }
 
 check_DirectMode() {
@@ -2019,6 +2023,67 @@ update_config() {
 	configTemp="$(mktemp)"
 	KEYNAME="/HOSTS/$hostNameSys/confHash"; read_etcd_global; confHash="$printvalue"
 	KEYNAME="/HOSTS/$hostNameSys/conf"; read_etcd_global; configData="$printvalue"
+	if [[ -z "$configData" ]]; then
+		if [[ ! -f "$configFile" ]]; then
+			echo "	ERR: No conf on disk or in etcd, cannot regenerate!"
+			KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: CONFIG BOOTSTRAP FAILURE"; write_etcd_global &
+			rm -f "$configTemp"
+			exit 1
+		fi
+		local rebuildTemp newChecksum sourceRevision
+		rebuildTemp="$(mktemp)"
+		# Start from the current conf, identity keys included
+		grep '^export ' "$configFile" > "$rebuildTemp"
+		KEYNAME="/HOSTS/$hostNameSys/conf"; read_etcd_json_revision; sourceRevision="${printvalue:-0}"
+		KEYNAME="/HOSTS/$hostNameSys/control/activeCodec"; read_etcd_global
+		local codecSelection="$printvalue" codecCmdline=""
+		if [[ -n "$codecSelection" ]]; then
+			KEYNAME="/UI/GLOBALS/CODECS/$codecSelection"; read_etcd_global; codecCmdline="$printvalue"
+		fi
+		KEYNAME="/HOSTS/$hostNameSys/control/IP"; read_etcd_global
+		local hostIpValue="$printvalue"
+		KEYNAME="/HOSTS/$hostNameSys/control/blankStatus"; read_etcd_global
+		local blankStatusValue="$printvalue"
+		KEYNAME="/UI/GROUPS/$groupHash/control/bannerStatus"; read_etcd_global
+		local bannerStatusValue="$printvalue"
+		KEYNAME="/UI/GROUPS/$groupHash/control/liveStreamStatus"; read_etcd_global
+		local liveStreamStatusValue="$printvalue"
+		KEYNAME="/HOSTS/$hostNameSys/control/channelData"; read_etcd_global
+		local channelDataValue="$printvalue"
+		KEYNAME="/HOSTS/$hostNameSys/INPUT_DEVICE_PRESENT"; read_etcd_global
+		local inputDevicePresentValue="$printvalue"
+		local pair key val
+		for pair in "HOST_IP:$hostIpValue" \
+			"activeCodec:$codecSelection" \
+			"codecCmdline:$codecCmdline" \
+			"blankStatus:$blankStatusValue" \
+			"bannerStatus:$bannerStatusValue" \
+			"liveStreamStatus:$liveStreamStatusValue" \
+			"channelData:$channelDataValue" \
+			"INPUT_DEVICE_PRESENT:$inputDevicePresentValue" \
+			"MOD_REVISION:$sourceRevision"; do
+			key="${pair%%:*}"; val="${pair#*:}"
+			[[ -z "$val" ]] && continue
+			if grep -q "^export $key=" "$rebuildTemp"; then
+				sed -i "s|^export $key=.*|export $key=\"$val\"|" "$rebuildTemp"
+			else
+				echo "export $key=\"$val\"" >> "$rebuildTemp"
+			fi
+		done
+		# Atomic swap, then checksum + txn writeback so peers can verify the same artifact
+		cat "$rebuildTemp" > "$configFile"
+		newChecksum="$(sha256sum <"$configFile" | tr -d ' \t\n-')"
+		local confPayload; confPayload="$(base64 -w0 "$configFile")"
+		KEYDATA="
+put \"/HOSTS/$hostNameSys/conf\" \"$confPayload\"
+put \"/HOSTS/$hostNameSys/confHash\" \"$newChecksum\"
+
+"
+		write_etcd_txn "$KEYDATA"
+		rm -f "$rebuildTemp" "$configTemp"
+		echo "	Local conf regeneration complete, revision $sourceRevision, hash $newChecksum"
+		exit 0
+	fi
 	# Decode base64 config data to temp file
 	echo "$configData" | base64 -d > "$configTemp"
 	# test config for data integrity
