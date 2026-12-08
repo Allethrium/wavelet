@@ -95,7 +95,7 @@ generate_tftpboot() {
 			generate_tftpboot "$retry_count"
 			return $?
 		fi
-	elif [[ "$DEPLOYMENT_MODE" == "LAN" || -n "$DEPLOYMENT_REGISTRY" ]]; then
+	elif [[ "$DEPLOYMENT_MODE" == "LAN" ]]; then
 		echo "	Pulling prebuilt container image from LAN registry server.."
 		# Try the deployment registry, then our own local registry, then local storage
 		local tftp_refs=()
@@ -116,7 +116,7 @@ generate_tftpboot() {
 		return $?
 	else
 		echo "	Building tftpboot container image and executing.."
-		if podman build --tag localhost/tftpboot -f /home/wavelet/containerfiles/Containerfile.tftpboot; then
+		if podman build --tag localhost/tftpboot -f /var/home/wavelet/containerfiles/Containerfile.tftpboot; then
 			podman run --privileged --security-opt label=disable -v /var/lib:/tmp/ "localhost/tftpboot"
 			return 0
 		else

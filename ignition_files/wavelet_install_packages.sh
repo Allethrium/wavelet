@@ -240,6 +240,31 @@ install_overlay_image(){
 		fi
 		echo "	Overlay image present in local storage."
 		OVERLAY_SRC_REF="localhost/${image}:latest"
+	elif [[ "${DEPLOYMENT_MODE:-}" == "STANDALONE" ]]; then
+		# The OCI container layers are built directly during standalone mode
+		local server_image="coreos_overlay_server${OVERLAY_SUFFIX}"
+		local client_cf="Containerfile.coreos.overlay.client"
+		local server_cf="Containerfile.coreos.overlay.server"
+		if [[ "${USE_BOOTC:-0}" == "1" ]]; then
+			client_cf="Containerfile.bootc.coreos.overlay.client"
+			server_cf="Containerfile.bootc.coreos.overlay.server"
+		fi
+		# STANDALONE builds RPM packages from scratch
+		if ! build_ffmpeg_rpms; then
+			echo "	ERROR: failed to build FFmpeg RPMs!"
+			return 1
+		fi
+		# build_container_image retries internally until its deadline.
+		if ! build_container_image "$image" "$client_cf"; then
+			echo "	ERROR: failed to build ${image}!"
+			return 1
+		fi
+		if ! build_container_image "$server_image" "$server_cf"; then
+			echo "	ERROR: failed to build ${server_image}!"
+			return 1
+		fi
+		echo "	Overlay images built locally."
+		OVERLAY_SRC_REF="localhost/${image}:latest"
 	else
 		pull_overlay "$image" || return 1
 		# The pulled ref depends on which pull_overlay attempt succeeded; pick
@@ -466,18 +491,25 @@ check_registry(){
 			echo "	Standalone deployment: no deployment registry, pulling from the internet."
 			oci_registry="svr.$DOMAIN"
 			externalReg=0
-			if ! podman pull "docker.io/library/registry"; then
-				echo "	ERROR: failed to pull registry image from docker.io!"
-				return 1
-			fi
+			# First boot may not have DNS/routing yet
+			local pull_deadline=$(( SECONDS + 300 ))
+			local pull_attempt=1
+			while true; do
+				if podman pull "docker.io/library/registry"; then
+					break
+				fi
+				if (( SECONDS >= pull_deadline )); then
+					echo "	ERROR: failed to pull registry image from docker.io after ${pull_attempt} attempts (~5min)!"
+					return 1
+				fi
+				echo "	Registry pull attempt ${pull_attempt} failed (no DNS/route yet?), retrying in 15s.."
+				pull_attempt=$((pull_attempt + 1))
+				sleep 15
+			done
 			# setup_registry_quadlet references localhost/registry:latest
 			podman tag "docker.io/library/registry:latest" "localhost/registry:latest" 2>/dev/null || true
-			echo "Registry IP and server IP match, generating OCI images locally, oci_registry set to: $oci_registry"
-			echo "Container images will be pulled from internet."
-			count=0
-			# Export implied in build function
-			build_container_image "coreos_overlay_client${OVERLAY_SUFFIX}" "Containerfile.coreos.overlay.client"
-			build_container_image "coreos_overlay_server${OVERLAY_SUFFIX}" "Containerfile.coreos.overlay.server"
+			echo "Standalone: registry image local, oci_registry set to: $oci_registry"
+			echo "Container images will be pulled from internet; overlay images will be built locally."
 			;;
 		LAN)
 			echo "	Deployment server is defined in wavelet.conf, utilizing external registry.."
@@ -515,8 +547,8 @@ check_registry(){
 sync_registry_image(){
 	# Ensure one image is present locally under a localhost/ name and pushed to local registry.
 	local source="$1"
-	local timeout=180
-	local max_retries=2
+	local timeout=300
+	local max_retries=5
 	local retry shortSource
 	# Normalize to the short image name regardless of how the source is spelled
 	# (FULL: "etcd" or "localhost/etcd"; LAN: "lan.example/etcd:latest"; internet:
@@ -528,12 +560,13 @@ sync_registry_image(){
 	else
 		echo "Starting pull for $source"
 		retry=1
+		# First boot DNS can take a few minutes to come up; be patient.
 		while (( retry <= max_retries )); do
 			if timeout $timeout podman pull "$source"; then
 				break
 			fi
-			echo "Pull attempt $retry failed for $source. Retrying in 5 seconds..."
-			sleep 5
+			echo "Pull attempt $retry failed for $source. Retrying in 15 seconds..."
+			sleep 15
 			retry=$((retry + 1))
 		done
 		if (( retry > max_retries )); then
@@ -693,23 +726,43 @@ build_container_image(){
 	echo -e "\n	Building container: $imageTarget"
 	# Build
 	count=$((count + 1 ))
-	if podman build --security-opt label=disable -t "localhost/$imageTarget" \
-		${env:+--env "$env"} \
-		-v="/var/home/wavelet/containerfiles:/mount:z" \
-		-f "/var/home/wavelet/containerfiles/${containerFile}" \
-		>> "./build_registry.log" 2>&1; then
-		echo -e "${GREEN}Built $imageTarget successfully${NC}"
-		# Export to registry
-		if [[ "$imageTarget" == *"server"* ]];then
-		  echo "    Built coreos_overlay_server OCI layer locally, leaving in local containers_storage.."
-		else
-		  export_container_image "$imageTarget"
-		fi
-		return $?
-	else
-		echo -e "${RED}		Failed to build $imageTarget${NC}"
-		return 1
+	# The bootc server layer builds derives from the already build client layer to save bandwidth
+	local -a build_args=()
+	if [[ "$containerFile" == *"bootc.coreos.overlay.server" ]]; then
+		build_args+=(--build-arg "REGISTRY=containers-storage:localhost")
 	fi
+	# Builds pull multi-GB base layers
+	# Retry logic for potential DNS / dial issues.
+	local build_deadline=$(( SECONDS + 2700 ))
+	local build_attempt=1
+	while true; do
+		if podman build --security-opt label=disable -t "localhost/$imageTarget" \
+			--network=host \
+			${env:+--env "$env"} \
+			${build_args[@]+"${build_args[@]}"} \
+			-v="/var/home/wavelet/containerfiles:/mount:z" \
+			-f "/var/home/wavelet/containerfiles/${containerFile}" \
+			"/var/home/wavelet/containerfiles" \
+			>> "./build_registry.log" 2>&1; then
+			echo -e "${GREEN}Built $imageTarget successfully${NC}"
+			break
+		fi
+		if (( SECONDS >= build_deadline )); then
+			echo -e "${RED}		Failed to build $imageTarget after ${build_attempt} attempts (~45min), giving up!${NC}"
+			return 1
+		fi
+		echo -e "${RED}		Build attempt ${build_attempt} for $imageTarget failed, retrying in 20s (see build_registry.log)${NC}"
+		build_attempt=$((build_attempt + 1))
+		sleep 20
+	done
+	# Export to registry.
+	# A failed push is non-fatal at this juncture because it's re-attempted later.
+	if [[ "$imageTarget" == *"server"* ]];then
+	  echo "    Built coreos_overlay_server OCI layer locally, leaving in local containers_storage.."
+	else
+	  export_container_image "$imageTarget" || echo "	WARNING: early push of $imageTarget failed (registry not up yet?); re-pushing after registry startup."
+	fi
+	return 0
 }
 
 export_container_image(){
@@ -728,6 +781,69 @@ export_container_image(){
 		echo -e "${RED}Failed to push $imageTarget${NC}"
 		return 1
 	fi
+}
+
+build_ffmpeg_rpms(){
+	# STANDALONE builds the FFmpeg RPMs from scratch
+	local ffmpeg_version="7.1.4"
+	local cf_dir="/var/home/wavelet/containerfiles"
+	local out_dir="$cf_dir/rpms"
+	local fcos_version="44"
+	local containerfile="Containerfile.build-ffmpeg-${ffmpeg_version}"
+	# Bootc pathway builds against the matching Fedora release (fc45).
+	if [[ "${USE_BOOTC:-0}" == "1" ]]; then
+		fcos_version="45"
+		containerfile="${containerfile}-fc${fcos_version}"
+	fi
+	# Already present (e.g. rerun after partial failure)?  Nothing to do.
+	if ls "$out_dir"/ffmpeg-${ffmpeg_version}-*.fc${fcos_version}.x86_64.rpm >/dev/null 2>&1; then
+		echo "	FFmpeg RPMs (fc${fcos_version}) already present, skipping build."
+		return 0
+	fi
+	mkdir -p "$out_dir"
+	echo "	Building FFmpeg ${ffmpeg_version} RPMs from scratch (fc${fcos_version}).."
+	local build_deadline=$(( SECONDS + 5400 ))
+	local attempt=1
+	local built=0
+	while (( attempt <= 5 && SECONDS < build_deadline )); do
+		if podman build --network=host \
+			-t "localhost/ffmpeg-builder" \
+			-f "$cf_dir/$containerfile" \
+			"$cf_dir" \
+			>> "./build_ffmpeg.log" 2>&1; then
+			built=1
+			break
+		fi
+		echo "	FFmpeg builder build attempt $attempt failed, retrying in 20s (see build_ffmpeg.log).."
+		attempt=$((attempt + 1))
+		sleep 20
+	done
+	if (( built != 1 )); then
+		echo "	ERROR: failed to build FFmpeg builder image!"
+		return 1
+	fi
+	# Extract the RPMs from the builder image.
+	local cname="ffmpeg-builder-run"
+	podman rm -f "$cname" >/dev/null 2>&1 || true
+	if ! podman create --name "$cname" --security-opt label=disable "localhost/ffmpeg-builder" >> "./build_ffmpeg.log" 2>&1; then
+		echo "	ERROR: failed to create FFmpeg builder container!"
+		podman rmi -f "localhost/ffmpeg-builder" >/dev/null 2>&1 || true
+		return 1
+	fi
+	if ! podman cp "$cname:/output/rpms/." "$out_dir" >> "./build_ffmpeg.log" 2>&1; then
+		echo "	ERROR: failed to copy FFmpeg RPMs out of builder container!"
+		podman rm -f "$cname" >/dev/null 2>&1 || true
+		podman rmi -f "localhost/ffmpeg-builder" >/dev/null 2>&1 || true
+		return 1
+	fi
+	podman rm -f "$cname" >/dev/null 2>&1 || true
+	podman rmi -f "localhost/ffmpeg-builder" >/dev/null 2>&1 || true
+	if ! ls "$out_dir"/ffmpeg-${ffmpeg_version}-*.fc${fcos_version}.x86_64.rpm >/dev/null 2>&1; then
+		echo "	ERROR: FFmpeg RPMs missing from $out_dir after extraction!"
+		return 1
+	fi
+	echo "	FFmpeg RPMs built and available in $out_dir."
+	return 0
 }
 
 rpm_ostree_ARM(){
