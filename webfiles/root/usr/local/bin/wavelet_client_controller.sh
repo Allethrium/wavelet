@@ -715,9 +715,12 @@ toggle_userInterface() {
 		rm -rf "/var/home/wavelet/config/webui.enabled"
 		uiDisable_moveUGWindow
 		swaymsg -s "$swaySocket" '[app_id="org.mozilla.firefox"] kill' 2>/dev/null
-		# We always revert to workspace 1 if disabling UI.
-		# On the server, this will be the log window, on a client, the UG output window.
-		swaymsg -s "$swaySocket" "workspace 1"
+		# Revert to the workspace holding the primary content after disabling UI.
+		if [[ "$hostNameSys" == *"svr"* ]]; then
+			swaymsg -s "$swaySocket" "workspace 1"
+		else
+			swaymsg -s "$swaySocket" "workspace 2"
+		fi
 		# Send more insistent termination signal to firefox if still running (hung etc.)
 		# pkill firefox
 	else
