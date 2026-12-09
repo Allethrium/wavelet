@@ -329,6 +329,7 @@ set_channelIndex(){
 			echo "	Network device mapping found, channel index: $channelIndex"
 		else
 			echo "	devpath lookup failure! Proceeding to guess (may result in the wrong input being shown)"
+			KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC devpath lookup failure"; write_etcd_global &
 			exit 1
 		fi
 	fi
@@ -350,6 +351,10 @@ set_channelIndex(){
 	echo "	Switching encoder to channel ${channelIndex%,*}"
 	response="$(nc 127.0.0.1 6162 <<<"capture.data ${channelIndex%,*}")"
 	echo "	Task complete with response code: $response"
+	# Task launched successfully - ensure healthStatus is updated
+	if systemctl --user is-active UltraGrid.Encoder.service >/dev/null 2>&1; then
+		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK: ENC STARTUP SUCCESS"; write_etcd_global
+	fi
 	exit 0
 }
 
