@@ -345,9 +345,18 @@ configure_ignition(){
 	if [[ -n "$KARG_DNS" ]]; then
 		karg_dns_field=":${KARG_DNS}"
 	fi
-	local new_karg="ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none${karg_dns_field} rd.net.timeout.carrier=3000 rd.net.timeout.ifup=5"
+	# network link has limited time <5s to come up
+	local new_karg="ip=${SVR_IP}::${SVR_GW}:${subnet}:svr.${DOMAIN:-wavelet.allethrium}::none${karg_dns_field} rd.net.timeout.carrier=5 rd.net.timeout.ifup=5"
+	# Stop networkmanager from hanging the entire spinup process for minutes
+	if [[ "${DEPLOYMENT_MODE:-}" != "STANDALONE" ]]; then
+		new_karg+=" rd.systemd.mask=NetworkManager-wait-online-initrd.service rd.net.dhcp.retry=0"
+	fi
 	echo "	Applying kernel args: ${new_karg}"
 	sed -i -E "s|ip=192\\.168\\.1\\.32::192\\.168\\.1\\.1:255\\.255\\.255\\.0:[^ ]*::none|${new_karg}|g" ${INPUTFILES}
+	if ! grep -qF "${SVR_IP}::${SVR_GW}:${subnet}" ${INPUTFILES}; then
+		echo -e "${RED}ERROR: kernel arg substitution failed - template ip= karg not found in ${INPUTFILES}.${NC}" >&2
+		exit 1
+	fi
 	# Transpile ONLY the server template to ignition.
 	echo "	Transpiling server_custom.yml to ignition with butane.."
 	/mnt/conf/bin/butane --pretty --files-dir "$scratchDir" server_custom.yml --output "$scratchDir/server.ign" \
