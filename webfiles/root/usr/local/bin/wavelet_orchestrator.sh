@@ -62,6 +62,7 @@ event_server(){
 		"encoder_ready")	handler_function="event_encoder_ready";;
 		"GROUP")	handler_function="event_change_group";;
 		"screenCastCapable")	handler_function="event_screenCastCapable";;
+		"WAVELET_SOFTWARE_UPDATE")	handler_function="event_software_update_report";;
 		"generateConf")	handler_function="event_generate_client_conf";;
 		*) exit 0;; #noop
 	esac
@@ -118,6 +119,17 @@ event_server(){
 event_screenCastCapable(){
 	# Notifies the UI that this device is screen cast capable and will (eventually) display a widget in adv. settings.
 	KEYNAME="/UI/HOSTS/$hostHash/control/screenCastCapable"; KEYVALUE="$triggerValue"; write_etcd_global &
+}
+
+event_software_update_report(){
+	# Completes the software update cycle by resetting the trigger keyval to 0.
+	if [[ "$triggerValue" == "0" ]]; then
+		echo "	Software update complete on $keyHostName, resetting UI update flag."
+	else
+		echo "	Software update reported a failure from $keyHostName: $triggerValue"
+		KEYNAME="/UI/HOSTS/$hostHash/control/softwareUpdateError"; KEYVALUE="$triggerValue"; write_etcd_global &
+	fi
+	KEYNAME="/UI/HOSTS/$hostHash/control/WAVELET_SOFTWARE_UPDATE"; KEYVALUE="0"; write_etcd_global
 }
 
 input_device_update(){

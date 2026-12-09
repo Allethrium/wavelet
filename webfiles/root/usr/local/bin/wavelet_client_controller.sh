@@ -80,6 +80,7 @@ detect_operation(){
 		"resetStatus")	    handler_function="event_reset";;
 		"revealStatus")	    handler_function="event_reveal";;
 		"updateImage")		handler_function="regenerate_staticImage";;
+		"WAVELET_SOFTWARE_UPDATE")	handler_function="event_software_update";;
 		"UIEnable")			handler_function="toggle_userInterface";;
 		"videoSource")		handler_function="wavelet_run";;
 		"confUpdate")		handler_function="update_config";;
@@ -366,6 +367,102 @@ device_redetect(){
 	"$WAVELET_DETECTV4L_MOD" "redetect"
 	exit 0
 }
+
+# Update software functionality
+event_software_update(){
+	local triggerValue="${etcdValue//\"/}"
+	if [[ "$triggerValue" != "1" ]]; then
+		# 0 = update already applied (or reset by the orchestrator), noop to avoid loops.
+		exit 0
+	fi
+	echo "	WAVELET_SOFTWARE_UPDATE flag detected, pulling update package from server.."
+	local serverVar="${SVR_HOSTNAME:-$(dnsdomainname)}"
+	local tarballUrl="http://${serverVar}:8080/ignition/wavelet_files_update.tar.gz"
+	local checksumUrl="http://${serverVar}:8080/ignition/wavelet_files_update.tar.gz.sha256"
+	local workDir="/var/home/wavelet/config/setup/software_update"
+	mkdir -p "$workDir"
+	if ! curl -s -L --max-time 300 -o "$workDir/wavelet_files_update.tar.gz" "$tarballUrl"; then
+		echo "	ERR:  Could not download $tarballUrl"
+		rm -rf "$workDir"
+		return 0
+	fi
+	if ! curl -s -L --max-time 30 -o "$workDir/wavelet_files_update.tar.gz.sha256" "$checksumUrl"; then
+		echo "	ERR:  Could not download $checksumUrl"
+		rm -rf "$workDir"
+		return 0
+	fi
+	# Verify the outer tarball's sha256 (server regenerated this with every publish)
+	local expectedSha actualSha
+	expectedSha="$(awk '{print $1}' "$workDir/wavelet_files_update.tar.gz.sha256" | head -1)"
+	actualSha="$(sha256sum "$workDir/wavelet_files_update.tar.gz" | cut -d' ' -f1)"
+	if [[ -z "$expectedSha" || "$expectedSha" != "$actualSha" ]]; then
+		echo "	ERR:  Checksum verification failed for wavelet_files_update.tar.gz"
+		echo "		Expected: $expectedSha"
+		echo "		Actual:   $actualSha"
+		rm -rf "$workDir"
+		return 0
+	fi
+	echo "	Checksum verification passed, extracting sub-archives.."
+	# The outer archive carries the sub-archives and a .sha256 listing each sub-archive's digest.
+	rm -rf "$workDir/webfiles"
+	mkdir -p "$workDir/webfiles"
+	if ! tar xf "$workDir/wavelet_files_update.tar.gz" -C "$workDir/webfiles"; then
+		echo "	ERR:  Failed to extract wavelet_files_update.tar.gz"
+		rm -rf "$workDir"
+		return 0
+	fi
+	# Verify every sub-archive against the manifest before touching system paths
+	local manifestOk="true" subArchive expectSha subActual
+	while read -r subArchive expectSha; do
+		[[ -z "$subArchive" || "$subArchive" == \#* ]] && continue
+		subActual="$(sha256sum "$workDir/webfiles/$subArchive" 2>/dev/null | cut -d' ' -f1)"
+		if [[ "$subActual" != "$expectSha" ]]; then
+			echo "	ERR:  Manifest mismatch for $subArchive (expected $expectSha, got $subActual)"
+			manifestOk="false"
+		fi
+	done < "$workDir/webfiles/MANIFEST.sha256"
+	if [[ "$manifestOk" != "true" ]]; then
+		rm -rf "$workDir"
+		return 0
+	fi
+	echo "	Manifest verification passed, applying update.."
+	# Apply the sub-archives to the live system paths
+	tar xJf "$workDir/webfiles/etc.tar.xz" -C / --no-same-owner --no-same-permissions 2>/dev/null || \
+		echo "	WARN: etc.tar.xz extraction reported errors"
+	tar xJf "$workDir/webfiles/wavelethome.tar.xz" -C / --no-same-owner --no-same-permissions || {
+		echo "	ERR:  wavelethome.tar.xz extraction failed"
+		rm -rf "$workDir"
+		return 0
+	}
+	tar xJf "$workDir/webfiles/usrlocalbin.tar.xz" -C / --no-same-owner --no-same-permissions || {
+		echo "	ERR:  usrlocalbin.tar.xz extraction failed"
+		rm -rf "$workDir"
+		return 0
+	}
+	# Post-extraction ownership and permissions (matches the installer update script)
+	chown -R wavelet:wavelet "/var/home/wavelet" 2>/dev/null || true
+	chown -R wavelet-root:wavelet-root "/var/home/wavelet-root" 2>/dev/null || true
+	chmod 0755 "/var/home/wavelet/http" 2>/dev/null || true
+	chmod -R 0755 "/var/home/wavelet/http-php" 2>/dev/null || true
+	chmod 0755 /usr/local/bin/* 2>/dev/null || true
+	# Keep the ramfs module copy in sync if it is mounted
+	if [[ -d "/var/wavelet_ramfs" ]]; then
+		cp -af /usr/local/bin/* /var/wavelet_ramfs/ 2>/dev/null || true
+	fi
+	rm -rf "$workDir"
+	# Report completion through our own /HOSTS prefix.
+	echo "	Software update applied on $(hostname), reporting completion.."
+	KEYNAME="/HOSTS/$hostNameSys/control/WAVELET_SOFTWARE_UPDATE"; KEYVALUE="0"; write_etcd_global
+	KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK: SOFTWARE UPDATED"; write_etcd_global &
+	# Modules are re-sourced fresh on every watch event, so the new code is already live.
+	(
+		sleep 5
+		systemctl --user daemon-reload
+		systemctl --user restart wavelet_client_controller.service
+	) >/dev/null 2>&1 &
+	return 0
+}
+
 # Reboot functionality
 event_reboot(){
 	if [[ -z "$etcdValue" ]]; then
