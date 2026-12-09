@@ -47,7 +47,7 @@ class Group {
 		});
 		this.inputs.set('1', {
 			hashID: '1',
-			labelText: 'Static Image',
+			labelText: 'Loop',
 			element: null,
 			parentHashID: this.hashID
 		});
@@ -340,7 +340,7 @@ class Host {
 		} else {
 			// lowInformationMode is active
 			// Fewer controls - no detail menu, host textbox is not editable.
-			container.appendChild(document.createTextNode(`HOST: ${escapeHTML(this.controls.label)}`));
+			container.appendChild(document.createTextNode(`${escapeHTML(this.controls.label)}`));
 		}
 		// Every client gets a health status indicator
 		// Blank control button is added in both modes UNLESS we are a net device.
@@ -1818,6 +1818,10 @@ function createHealthIndicator(hostInstance) {
 			value: '3',
 			label: 'Fatal'
 		},
+		'FATAL': {
+			value: '3',
+			label: 'Fatal'
+		},
 		'UNR': {
 			value: '4',
 			label: 'Offline'
@@ -2164,7 +2168,7 @@ function createFilePicker(objectData) {
 	// We also need to enforce a size limit both here, and on the PHP backend.
 	let fileDiv = document.createElement("div");
 	let fileSpan = document.createElement("span");
-	fileSpan.setAttribute("title", "Upload a file to become the image served by this group's Static Image input option.");
+	fileSpan.setAttribute("title", "Upload a file to become the image served by this group's Loop input option.");
 	fileSpan.textContent = "Select Image File";
 	fileSpan.classList.add("label");
 	fileDiv.appendChild(fileSpan);
@@ -3058,14 +3062,14 @@ async function createGroupElement(groupItem) {
 		buttonCategory: "INPUT",
 		toggleOn: false
 	}));
-// Static Image button
+// Loop button (copy of static image button effectively)
 	groupStaticsDiv.appendChild(createUnifiedButton({
 		parentItem: groupItem,
 		parentHash: "1",
 		groupHash: groupItem.hashID,
 		control: null,
 		title: "Activate This Input",
-		dataLabel: "STATIC IMAGE",
+		dataLabel: "LOOP",
 		operation: "activate_input",
 		value: "1",
 		buttonCategory: "INPUT",
@@ -3130,7 +3134,7 @@ async function createGroupElement(groupItem) {
 		// Simple mode
 		// Generates a simple header with the group name
 		let groupLabelDiv = document.createElement("div");
-		groupLabelDiv.appendChild(document.createTextNode(` GROUP: ${groupItem.controls.label}`));
+		groupLabelDiv.appendChild(document.createTextNode(`${groupItem.controls.label}`));
 		groupLabelDiv.classList.add('group_control_row_div');
 		groupLabelDiv.setAttribute('title', "The group's label designation (user-modifiable in advanced mode)");
 		groupLabelDiv.classList.add("buttons_container");
@@ -3502,7 +3506,7 @@ async function handleHostEvents(event) {
 				console.debug(`Skipping host control update (${controlName}) - host instance not yet created for ${hashID}`);
 				return;
 			}
-			console.info("Host: " + hostInstance.controls.label + " Event for control: ", controlName);
+			console.info(hostInstance.controls.label + " Event for control: ", controlName);
 			if (controlName in hostInstance.controls) {
 				const currentValue = hostInstance.controls[controlName];
 				if (String(currentValue) === String(event.value)) {

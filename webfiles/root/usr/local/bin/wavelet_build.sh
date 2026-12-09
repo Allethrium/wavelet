@@ -1055,6 +1055,31 @@ event_generate_hotplug(){
 		[Install]
 		WantedBy=default.target
 	EOF
+	# USB video stick playback.
+	cat > "/var/home/wavelet/.config/systemd/user/wavelet_loopmedia@.service" <<-EOF
+		[Unit]
+		Description=USB Loop Media Processing for %i
+
+		[Service]
+		RemainAfterExit=no
+		Type=oneshot
+		TimeoutStartSec=900
+		ExecStart=${WAVELET_DETECTV4L_MOD} loopprocess %i
+	EOF
+	# Loop media removal
+	cat > "/var/home/wavelet/.config/systemd/user/wavelet_loopmedia_delete@.service" <<-EOF
+		[Unit]
+		Description=USB Loop Media Removal for %i
+
+		[Service]
+		RemainAfterExit=no
+		Type=oneshot
+		TimeoutStartSec=30
+		ExecStart=${WAVELET_DETECTV4L_MOD} loopdelete %i
+
+		[Install]
+		WantedBy=default.target
+	EOF
 }
 event_generate_host_monitor(){
 	# Templates for Device health monitoring.  Each host gets one.
@@ -1128,9 +1153,9 @@ event_checkGroups(){
 	# /UI/GROUPS/$hash 		                            =	the UI entry for the group
 	# /UI/GROUPS/groupControl/$groupHash/control/       =	the control keys for this group;
 	#   /audioStatus                                    =   controls audio on/off for that group
-	#   /bannerStatus                                   =   controls the generation of a transparent banner on that encoder
+	#   /bannerStatus                                   =   controls the transparent banner on each client (swayimg room overlay; ffmpeg watermark on livestream)
 	#	/blankStatus		                            =	the blank status of all clients + encoders
-	#   /livestreamStatu                                =   controls whether the encoder will send an RTP stream to specified URL
+	#   /livestreamStatus                               =   controls whether the group is livestreamed (ffmpeg pusher, watermarked with the operational banner)
 	#   /inputPersist                                   =   controls the input persistence across reboots
 	#   /isPrimary                                      =   tells us this is the primary group and cannot be deleted.
 	#	/reboot			                                =	cold restart on every host in the group

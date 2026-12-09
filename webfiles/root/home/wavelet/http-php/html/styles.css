@@ -1015,7 +1015,7 @@ body {
 .host-buttons {
     display: flex;
     flex-direction: row;
-    padding: var(--padding-small);
+    padding: var(--padding-medium);
     justify-content: left;
     align-items: center;
     gap: 8px;

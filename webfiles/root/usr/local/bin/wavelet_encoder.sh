@@ -171,7 +171,6 @@ generate_local_args(){
 
 generate_systemd_unit(){
 	# Checks for requested device and regenerates the systemD unit if it is not available
-	read_banner_status
 	# For Audio we will select pipewire here as it seems to do a decent job of finding the current device or providing a null if none.
 	audiovar="-s pipewire"
 	# If we are running an encoder, we are now (by default) running a reflector also.
@@ -204,7 +203,6 @@ generate_systemd_unit(){
 	# Note excl_init so we don't open all the input devices at once.
 	commandLine=(\
 		[1]="--tool uv" \
-		[2]="$filterVar" \
 		[3]="--control-port 6162" \
 		[4]="-f V:rs:200:250" \
 		[11]="-t switcher:excl_init" [21]="$serverInputvar" [22]="$localInputvar" [29]="$audiovar" \
@@ -356,58 +354,6 @@ set_channelIndex(){
 		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK: ENC STARTUP SUCCESS"; write_etcd_global
 	fi
 	exit 0
-}
-
-read_banner_status(){
-	# Reads Filter settings, should be banner.pam most of the time
-	# If banner isn't enabled filterVar will be null, as the logo.c file can result in crashes with RTSP streams and some other pixel formats.
-	KEYNAME="/UI/GROUPS/$groupHash/control/bannerStatus"; read_etcd_global; bannerStatus="$printvalue"
-	echo -e "		Banner status is: $bannerStatus"
-	if [[ "$bannerStatus" -eq 1 ]]; then
-		echo "		Banner is enabled, so filterVar will be set appropriately."
-		echo "		Note currently the logo.c file in UltraGrid can generate errors on particular kinds of streams!"
-		bannerTextGenerator
-		KEYNAME="uv_filter_cmd"; read_etcd_global
-		filterVar="$(base64 -d <<<"$printvalue")"
-		echo "	filterVar is: $filterVar"
-		if [[ "$filterVar" == "--capture-filter" ]]; then
-			echo "filterVar has an illegal or incomplete command, unsetting.."
-			unset filterVar
-		fi
-	else
-		echo -e "	Banner is not enabled, so filterVar will be set to NULL..\n"
-		unset filterVar
-	fi
-}
-
-bannerTextGenerator(){
-	# Replaces wavelet_textgen.sh
-	KEYNAME="/UI/GROUPS/$groupHash/control/liveStreamStatus"; read_etcd_global
-	if [[ "$printvalue" -eq 1 ]]; then
-		lsflag=':  Livestreaming Enabled'
-		color="rgba(255, 0, 0, 0.2)"
-		backgroundcolor="rgba(255, 0, 0, 0.3)"
-	else
-		lsflag=''
-	fi
-	KEYNAME="/UI/GROUPS/$groupHash/control/bannerContent"; read_etcd_global
-	filterselection="$printvalue"
-	color="rgba(65, 105, 225, 0.2)"
-	backgroundcolor="rgba(45, 85, 205, 0.3)"
-	filter_is_livestreaming
-	filter="○ $filterselection $lsflag"
-	# We MUST generate a BMP - generating a PNG or other format does horrible things when converted to PAM.
-	# working colorspace sRGB
-	magick -size 600x50 \
-		--pointsize 30 \
-		-background "$color" \
-		-bordercolor "$backgroundcolor" \
-		-border 1 \
-		-gravity West \
-		-fill white label:"%-  $filter" \
-		-colorspace sRGB /home/wavelet/banner.bmp
-	mogrify -format pam /home/wavelet/banner.bmp
-	echo "	Banner.pam generated for value $filter"
 }
 
 

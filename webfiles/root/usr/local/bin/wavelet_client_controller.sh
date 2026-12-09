@@ -2338,12 +2338,210 @@ put \"/HOSTS/$hostNameSys/confHash\" \"$newChecksum\"
 }
 
 
+# File-input from USB media
+LOOP_MEDIA_MOUNT_BASE="/run/loopmedia"
+LOOP_MEDIA_RAM_BASE="/dev/shm"
+WAVELET_UID=1337
+WAVELET_GID=1337
+
+loop_health_report(){
+	# Non-fatal informational healthStatus write (no desktop popup)
+	KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="$1"; write_etcd_global &
+	echo "	$1"
+}
+
+loop_pick_latest_video(){
+	# Reads the newest video file at the top dir of the stick
+	# No other files are read, symlinks and deeper dirs are ignored.
+	local mountPoint="$1"
+	local best="" bestMtime=-1 f m
+	while IFS= read -r -d '' f; do
+		m=$(stat -c %Y "$f" 2>/dev/null) || continue
+		if (( m > bestMtime )); then
+			bestMtime="$m"
+			best="$f"
+		fi
+	done < <(find -P "$mountPoint" -maxdepth 1 -xdev -type f \
+		\( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' -o -iname '*.mxf' \
+		   -o -iname '*.mts' -o -iname '*.m2ts' -o -iname '*.ts' -o -iname '*.avi' \
+		   -o -iname '*.wmv' -o -iname '*.mpg' -o -iname '*.mpeg' \) \
+		-print0 2>/dev/null)
+	echo "$best"
+}
+
+loop_media_process(){
+	# Entry point for the "add" side.
+	# Called with the block device node as $1, already mounted read-only by detectv4l as root.
+	local devnode="$1"
+	local escaped="${devnode//\//_}"
+	local mountPoint="${LOOP_MEDIA_MOUNT_BASE}/${escaped}"
+	local ramDir="${LOOP_MEDIA_RAM_BASE}/wavelet_loopmedia_${escaped}"
+	local mediaFile; local fileSize; local memAvailable; local shmAvailable; local required
+	local fsType; local deviceHash; local deviceLabel; local interfaceEntry; local serial; local fsUuid
+	local ugFileCmd
+	# Host-type gate: only encoders and the server can produce a Loop input.
+	if [[ -z "${HOST_TYPE:-}" ]]; then
+		KEYNAME="/HOSTS/$hostNameSys/control/type"; read_etcd_global; HOST_TYPE="$printvalue"
+	fi
+	case "$HOST_TYPE" in
+		enc|svr) ;;
+		*) echo "	Host type '$HOST_TYPE' cannot process loop media, noop."; return 0 ;;
+	esac
+	if ! mountpoint -q "$mountPoint" 2>/dev/null; then
+		echo "	ERR: $mountPoint is not mounted, aborting loop media processing."
+		generate_errorDisplay "ERR: LOOP MEDIA MOUNT MISSING"
+		return 1
+	fi
+	mediaFile="$(loop_pick_latest_video "$mountPoint")"
+	if [[ -z "$mediaFile" || ! -f "$mediaFile" ]]; then
+		echo "	No video file at top level of $devnode (flat filesystem required), noop."
+		loop_health_report "ERR: NO VIDEO FILE AT TOP LEVEL OF USB DEVICE"
+		return 1
+	fi
+	echo "	Newest video file: $mediaFile"
+	# RAM capacity check so we can ensure the file sits comfortably in RAM.
+	fileSize=$(stat -c %s "$mediaFile" 2>/dev/null)
+	if [[ -z "$fileSize" ]] || (( fileSize == 0 )); then
+		loop_health_report "ERR: LOOP MEDIA FILE UNREADABLE OR EMPTY"
+		return 1
+	fi
+	memAvailable=$(awk '/MemAvailable/{print $2}' /proc/meminfo)
+	shmAvailable=$(df -k --output=avail "$LOOP_MEDIA_RAM_BASE" 2>/dev/null | tail -1 | tr -d ' ')
+	shmAvailable="${shmAvailable:-0}"
+	(( shmAvailable > memAvailable )) && shmAvailable="$memAvailable"
+	required=$(( fileSize + 65536 ))   # 64 MiB safety margin (tmpfs pages + work headroom)
+	if (( shmAvailable < required )); then
+		echo "	ERR: file (${fileSize} bytes) exceeds available RAM/tmpfs (${shmAvailable} kB), refusing to persist to disk."
+		loop_health_report "ERR: USB MEDIA EXCEEDS AVAILABLE RAM FOR LOOP"
+		return 1
+	fi
+	# Copy to RAM
+	rm -rf "$ramDir"
+	install -d -m 700 "$ramDir" || { loop_health_report "ERR: RAM COPY FAILED"; return 1; }
+	if ! cp --sparse=always "$mediaFile" "$ramDir/media" 2>/dev/null; then
+		echo "	ERR: copy to RAM failed (may have been removed mid-copy)."
+		rm -rf "$ramDir"
+		loop_health_report "ERR: LOOP MEDIA RAM COPY FAILED"
+		return 1
+	fi
+	local ramFile="$ramDir/media"
+	# Clamscan the RAM copy
+	if ! clamscan --no-summary "$ramFile" >/dev/null 2>&1; then
+		echo "	CRITICAL: Malicious payload detected in $mediaFile"
+		rm -rf "$ramDir"
+		generate_errorDisplay "FATAL: SECURITY: MALICIOUS CONTENT ON USB DEVICE, NOOP"
+		return 1
+	fi
+
+	# Format validation: ffprobe parse and smoke test at the file midpoint.
+	fsType="$(lsblk -no FSTYPE "$devnode" 2>/dev/null | tr -d ' ')"
+	serial="$(udevadm info --query=property --value -n "$devnode" ID_SERIAL_SHORT 2>/dev/null)"
+	fsUuid="$(blkid -o value -s UUID "$devnode" 2>/dev/null)"
+	if ! ffprobe -v error --show_format --show_streams "$ramFile" >/dev/null 2>&1; then
+		echo "	ERR: ffprobe rejected $mediaFile"
+		rm -rf "$ramDir"
+		loop_health_report "ERR: FORMAT: VIDEO FILE FORMAT UNSUPPORTED"
+		return 1
+	fi
+	if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_type,width,height -of csv "$ramFile" 2>/dev/null | grep -q "video"; then
+		echo "	ERR: no usable video stream in $mediaFile"
+		rm -rf "$ramDir"
+		loop_health_report "ERR: FORMAT: VIDEO FILE FORMAT UNSUPPORTED"
+		return 1
+	fi
+	local duration; local seekPos
+	duration="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$ramFile" 2>/dev/null | cut -d, -f1)"
+	seekPos=0
+	if [[ -n "$duration" ]] && (( $(echo "$duration > 20" | bc -l) )); then
+		seekPos=$(echo "$duration / 2" | bc)
+	fi
+	# Integrity test decode 5s from the midpoint.  Never a full-file decode.
+	if ! timeout 90 ffmpeg -v error -ss "$seekPos" -t 5 -i "$ramFile" -f null - >/dev/null 2>&1; then
+		echo "	ERR: decode smoke test failed for $mediaFile"
+		rm -rf "$ramDir"
+		loop_health_report "ERR: FORMAT: VIDEO FILE FORMAT UNSUPPORTED"
+		return 1
+	fi
+	# Register the input
+	deviceLabel="LOOP-${fsType:-RAW}:${serial:-noserial}"
+	deviceLabel="${deviceLabel//[^[:alnum:]_-]/_}"
+	deviceHash="$(sha256sum <<<"$hostNameSys, $deviceLabel, $fsUuid" | tr -d '[:space:]-')"
+	# Packed format: HOSTNAME;DEVICE LABEL;SOURCE PATH:DEVICE_TYPE
+	interfaceEntry="$hostNameSys;$deviceLabel;$ramFile:HOST;USB-LOOP"
+	ugFileCmd="-t avformat:device=${ramFile}:loop=1"
+	local BASEKEYNAME="/HOSTS/$hostNameSys"
+	local KEYDATA="
+put $BASEKEYNAME/inputs/$deviceHash \"$interfaceEntry\"
+put $BASEKEYNAME/inputs/devpath_lookup/$deviceHash \"$mountPoint\"
+put $BASEKEYNAME/inputs/hash_lookup$mountPoint \"$deviceHash\"
+put $BASEKEYNAME/inputs/cmd$ramFile \"$ugFileCmd\"
+put $BASEKEYNAME/control/inputUpdate \"1\"
+put $BASEKEYNAME/INPUT_DEVICE_PRESENT \"1\"
+put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
+"
+	write_etcd_txn "$KEYDATA"
+	sed -i 's/export INPUT_DEVICE_PRESENT="0"/export INPUT_DEVICE_PRESENT="1"/' "$configFile" 2>/dev/null
+	loop_health_report "NOTE: VIDEO FILE VALID, GENERATING INPUT"
+	echo "	Loop input registered: $deviceHash from $ramFile"
+}
+
+loop_media_remove(){
+	# Remove the file media and etcd entries
+	local devnode="$1"
+	local escaped="${devnode//\//_}"
+	local mountPoint="${LOOP_MEDIA_MOUNT_BASE}/${escaped}"
+	local ramDir="${LOOP_MEDIA_RAM_BASE}/wavelet_loopmedia_${escaped}"
+	local deviceHash; local BASEKEYNAME="/HOSTS/$hostNameSys"
+	deviceHash="$(KEYNAME="$BASEKEYNAME/inputs/hash_lookup$mountPoint"; read_etcd_global; echo "$printvalue")"
+	if [[ -n "$deviceHash" ]]; then
+		echo "	Removing loop input $deviceHash for $devnode"
+		# If this input is the group's active source, fall back to the Loop default (sourceHash 1).
+		KEYNAME="$BASEKEYNAME/control/GROUP"; read_etcd_global; local currentGroup="$printvalue"
+		if [[ -n "$currentGroup" ]]; then
+			KEYNAME="/UI/GROUPS/$currentGroup/sourceHash"; read_etcd_global; local currentSource="$printvalue"
+			if [[ "$currentSource" == "$deviceHash" ]]; then
+				echo "	Currently active source removed, resetting group to Loop default."
+				KEYNAME="/UI/GROUPS/$currentGroup/sourceHash"; KEYVALUE="1"; write_etcd_global &
+			fi
+		fi
+		local KEYDATA="
+del $BASEKEYNAME/inputs/$deviceHash --prefix
+del $BASEKEYNAME/inputs/devpath_lookup/$deviceHash --prefix
+del $BASEKEYNAME/inputs/hash_lookup$mountPoint --prefix
+del $BASEKEYNAME/inputs/cmd${LOOP_MEDIA_RAM_BASE}/wavelet_loopmedia_${escaped}/media --prefix
+put $BASEKEYNAME/control/inputUpdate \"1\"
+put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
+"
+		write_etcd_txn "$KEYDATA"
+		echo "	Notified orchestrator; UI option will be pruned by compare_entries()."
+	else
+		echo "	No loop input hash found for $mountPoint, nothing to deregister."
+	fi
+	# Remove the RAM copy immediately
+	rm -rf "$ramDir"
+	# drop any stale loop RAM dirs whose mount point is gone.
+	local staleDir
+	for staleDir in "$LOOP_MEDIA_RAM_BASE"/wavelet_loopmedia_*; do
+		[[ -e "$staleDir" ]] || continue
+		local staleMount="${LOOP_MEDIA_MOUNT_BASE}/${staleDir##*wavelet_loopmedia_}"
+		if ! mountpoint -q "$staleMount" 2>/dev/null; then
+			echo "	Cleaning orphaned loop media RAM copy: $staleDir"
+			rm -rf "$staleDir"
+		fi
+	done
+}
+
+
 ###
 #
 # Main
 #
 ###
 
+
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+	return 0
+fi
 
 exec >>/var/home/wavelet/logs/client.log 2>&1
 
