@@ -499,6 +499,7 @@ event_reset(){
 		systemctl --user restart UltraGrid.Decoder.service --no-block
 		KEYNAME="/HOSTS/$hostNameSys/control/resetStatus"; KEYVALUE="0"; write_etcd_global &
 	    KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="WARN: RESTARTING ULTRAGRID"; write_etcd_global &
+		reapply_ug_window_state
 		echo  "     Task Complete."
 		exit 0
 	fi
@@ -1742,6 +1743,7 @@ regenerate_decoder_ugUnit(){
 	echo "        Decoder start successful!"
 	KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE=0; write_etcd_global &
 	rm -rf /var/home/wavelet/config/decoder_tries
+	reapply_ug_window_state
 	get_ipValue
 }
 regenerate_staticImage(){
@@ -2045,6 +2047,48 @@ find_ug_con_id(){
     fi
 }
 
+# Returns 0 if the given con_id currently exists in the sway tree.
+ug_window_exists(){
+	swaymsg -t get_tree -s "$swaySocket" \
+		| jq -r 'recurse(.nodes[]?, .floating[]?) | select((.app_id == "uv") or (.window_properties.class == "uv")) | .id // empty' \
+		| grep -qx "$1"
+}
+
+reapply_ug_window_state(){
+	# Checks for an re-applies the correct UG window state once it is available.
+	if [[ "$hostNameSys" == *"svr"* ]]; then
+		return 0
+	fi
+	# if UI mode is off, fullscreen is the correct state
+	if [[ ! -f "/var/home/wavelet/config/webui.enabled" ]]; then
+		return 0
+	fi
+	get_swaySocket || return 1
+	local cacheFile="/var/home/wavelet/config/ug_con_id.cache"
+	local oldId; oldId="$(cat "$cacheFile" 2>/dev/null)"
+	# The old window is gone with the old process; force rediscovery.
+	rm -f "$cacheFile"
+	local waited=0 ugId=""
+	while (( waited < 30 )); do
+		ugId="$(swaymsg -t get_tree -s "$swaySocket" \
+			| jq -r 'recurse(.nodes[]?, .floating[]?) | select((.app_id == "uv") or (.window_properties.class == "uv")) | .id // empty' \
+			| head -n1)"
+		if [[ -n "$ugId" && "$ugId" != "$oldId" ]]; then
+			break
+		fi
+		sleep 1
+		(( waited++ ))
+	done
+	if [[ -z "$ugId" || "$ugId" == "$oldId" ]]; then
+		echo "	No new UltraGrid window appeared within ${waited}s, skipping window state re-apply."
+		return 1
+	fi
+	# Give sway a beat to finish mapping the new window before moving it.
+	sleep 1
+	echo "	Re-applying UI window state to new UltraGrid window (id $ugId).."
+	uiEnable_moveUGWindow
+}
+
 uiEnable_moveUGWindow(){
     # Moves UltraGrid window when UI gets enabled.
     if [[ "$hostNameSys" == *"svr"* ]]; then
@@ -2090,10 +2134,15 @@ uiEnable_moveUGWindow(){
         KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: No UltraGrid sway window ID"; write_etcd_global &
         return 0
     fi
-    # Verify UltraGrid window exists before issuing move commands
-    if ! swaymsg -t get_tree -s "$swaySocket" | jq -r 'recurse(.nodes[]?, .floating[]?) | select((.app_id == "uv") or (.window_properties.class == "uv")) | .id // empty' | grep -qx "$ugId"; then
-        echo "	Warning: UltraGrid window no longer exists, skipping move commands."
-        return 0
+    # Verify UltraGrid window exists before issuing move commands and update the cached state if necessary
+    if ! ug_window_exists "$ugId"; then
+        echo "	Warning: cached UltraGrid window ID stale, rediscovering.."
+        rm -f "/var/home/wavelet/config/ug_con_id.cache"
+        ugId="$(find_ug_con_id)" || true
+        if [[ -z "$ugId" ]] || ! ug_window_exists "$ugId"; then
+            echo "	Warning: UltraGrid window no longer exists, skipping move commands."
+            return 0
+        fi
     fi
     swaymsg -s "$swaySocket" "[con_id=$ugId] floating enable" >/dev/null
     swaymsg -s "$swaySocket" "[con_id=$ugId] fullscreen disable" >/dev/null
@@ -2143,10 +2192,14 @@ uiDisable_moveUGWindow(){
             KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: No UltraGrid sway window ID"; write_etcd_global &
             return 0
         fi
-        # Verify UltraGrid window exists before issuing move commands
-        if ! swaymsg -t get_tree -s "$swaySocket" | jq -r 'recurse(.nodes[]?, .floating[]?) | select((.app_id == "uv") or (.window_properties.class == "uv")) | .id // empty' | grep -qx "$ugId"; then
-            echo "	Warning: UltraGrid window no longer exists, skipping move commands."
-            return 0
+        if ! ug_window_exists "$ugId"; then
+            echo "	Warning: cached UltraGrid window ID stale, rediscovering.."
+            rm -f "/var/home/wavelet/config/ug_con_id.cache"
+            ugId="$(find_ug_con_id)" || true
+            if [[ -z "$ugId" ]] || ! ug_window_exists "$ugId"; then
+                echo "	Warning: UltraGrid window no longer exists, skipping move commands."
+                return 0
+            fi
         fi
         echo "	Moving UltraGrid output container to workspace $workspace.."
         swaymsg -s "$swaySocket" "[con_id=$ugId] move container to workspace number $workspace" >/dev/null
