@@ -84,7 +84,9 @@ event_server(){
 			[Install]
 			WantedBy=multi-user.target
 		EOF
-		systemctl enable tftpd.service --now
+		if ! systemctl daemon-reload || ! systemctl start tftpd.service kea.service; then
+			echo "	ERR: DHCP: Failed to start tftpd/kea quadlet services - PXE boot will be broken!" >> "$logName"
+		fi
 		# PTP AES67 grandmaster clock for more accurate A/V sync
 		mkdir -p "/etc/systemd/system/ptp4l.service.d/"
 		cat > "/etc/systemd/system/ptp4l.service.d/override.conf" <<-EOF
