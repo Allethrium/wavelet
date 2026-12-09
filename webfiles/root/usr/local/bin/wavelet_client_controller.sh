@@ -703,7 +703,8 @@ toggle_userInterface() {
 	# Legacy settings from config file
 	# for_window [app_id="uv"] floating enable, fullscreen enable
 	# for_window [class="uv"] floating enable, fullscreen enable
-	get_swaySocket
+	# Abort the whole toggle if sway is unreachable
+	get_swaySocket || { echo "	ERROR: sway socket unavailable, aborting UI toggle."; return 1; }
 	echo "	Checking for running UltraGrid container.."
 	local width; local height; local displayResolution; local noDecoderWindow; local workspace
 	noDecoderWindow=false
@@ -712,7 +713,7 @@ toggle_userInterface() {
 		notify-send -e "UI Disabled"
 		rm -rf "/var/home/wavelet/config/webui.enabled"
 		uiDisable_moveUGWindow
-		swaymsg -s "$swaySocket" "[app_id="org.mozilla.firefox"] kill" 2>/dev/null
+		swaymsg -s "$swaySocket" '[app_id="org.mozilla.firefox"] kill' 2>/dev/null
 		# We always revert to workspace 1 if disabling UI.
 		# On the server, this will be the log window, on a client, the UG output window.
 		swaymsg -s "$swaySocket" "workspace 1"
@@ -721,22 +722,31 @@ toggle_userInterface() {
 	else
 		echo "	Enabling Web interface on this host.  Recommend keyboard/mouse as Human Interface Device!"
 		notify-send -e "UI Enabled"
-		# Determine workspace for enabling UI
+		# Determine workspace for enabling UI.
+		# The UG window lives on workspace 2 so browser must launch there too
 		if [[ "$hostNameSys" == *"svr"* ]]; then
-			elapsedBootTime="$(uptime | awk '{print $3}')"
-			if [[ $elapsedBootTime -lt 3 ]]; then
+			local bootUptimeSecs
+			bootUptimeSecs="$(awk '{printf "%d", $1}' /proc/uptime)"
+			if (( bootUptimeSecs < 180 )); then
 				workspace=2
 			else
 				workspace=3
 			fi
 		else
-			workspace=3
+			workspace=2
+		fi
+		# Resolve the server URL
+		local svrUrl="${SVR_HOSTNAME:-${serverHostname:-$(dnsdomainname)}}"
+		if [[ -z "$svrUrl" ]]; then
+			echo "	ERROR: No server hostname resolvable, cannot launch browser at a usable URL."
+			KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: No server hostname for UI"; write_etcd_global &
+			return 1
 		fi
 		uiEnable_moveUGWindow
 		echo "$workspace" > "/var/home/wavelet/config/webui.enabled"
+		echo "	Launching web browser on workspace $workspace with args:  /usr/bin/firefox $svrUrl"
 		swaymsg -s "$swaySocket" "workspace $workspace"
-		echo "	Launching web browser with args:  /usr/bin/firefox $SVR_HOSTNAME"
-		swaymsg -s "$swaySocket" exec "/usr/bin/firefox $SVR_HOSTNAME"
+		swaymsg -s "$swaySocket" exec "/usr/bin/firefox $svrUrl"
 	fi
 }
 toggle_screencast(){
@@ -2089,8 +2099,11 @@ uiEnable_moveUGWindow(){
     swaymsg -s "$swaySocket" "[con_id=$ugId] fullscreen disable" >/dev/null
     swaymsg -s "$swaySocket" "[con_id=$ugId] resize set $targetWidth $targetHeight" >/dev/null
     echo "	Moving UltraGrid container to workspace $workspace.."
-    swaymsg -s "$swaySocket" "[con_id=$ugId] move container to workspace $workspace" >/dev/null
-    swaymsg -s "$swaySocket" "[con_id=$ugId] move position 1400 0" >/dev/null
+    swaymsg -s "$swaySocket" "[con_id=$ugId] move container to workspace number $workspace" >/dev/null
+    # Dock to the right edge so it sits beside the browser pane.  The old
+    # hardcoded 1400 assumed a ~2800px-wide display and pushed the window
+    # off-screen on single-output laptops.
+    swaymsg -s "$swaySocket" "[con_id=$ugId] move position $(( width - targetWidth )) 0" >/dev/null
 }
 
 uiDisable_moveUGWindow(){
@@ -2136,7 +2149,7 @@ uiDisable_moveUGWindow(){
             return 0
         fi
         echo "	Moving UltraGrid output container to workspace $workspace.."
-        swaymsg -s "$swaySocket" "[con_id=$ugId] move container to workspace $workspace" >/dev/null
+        swaymsg -s "$swaySocket" "[con_id=$ugId] move container to workspace number $workspace" >/dev/null
         echo "	Resizing UltraGrid output container to fullscreen.."
         swaymsg -s "$swaySocket" "[con_id=$ugId] floating disable" >/dev/null
         swaymsg -s "$swaySocket" "[con_id=$ugId] resize set $width $height" >/dev/null
