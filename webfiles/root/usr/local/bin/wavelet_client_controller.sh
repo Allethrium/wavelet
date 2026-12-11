@@ -71,6 +71,8 @@ detect_operation(){
 		"label")			handler_function="event_relabel";;
 		"authScreencast")	handler_function="authorize_screencast";;
 		"blankStatus")		handler_function="event_blank";;
+		"bannerStatus")		handler_function="event_host_banner";;
+		"liveStreamStatus")	handler_function="event_host_liveStream";;
 		"deprovision")		handler_function="event_deprovision";;
 		"directMode")		handler_function="event_set_directMode";;
 		"enableScreencast")	handler_function="toggle_screencast";;
@@ -176,11 +178,45 @@ event_group_enable_audio() {
 }
 
 event_group_enable_banner() {
-	# Enables the graphical banner
-	# TODO - this should now be printed on the decoder side via swayimg, as wlroots will be quicker than UG
-	# This also avoids watermarking the stream
-	echo "	Banner enabled"
-	# encoder handles the rest
+	# Enables the graphical banner for all hosts in this group
+	# The banner is rendered client-side via swayimg over the UltraGrid window
+	local KEYVALUE
+	if [[ "$etcdValue" == "1" ]]; then
+	  echo "	Enabling banner for group $groupHash"
+	  KEYVALUE="1"
+	else
+		# Privacy gate: the livestream cannot run without the banner visible.
+		local liveStreamStatus="0"
+		KEYNAME="/UI/GROUPS/$groupHash/control/liveStreamStatus"; read_etcd_global
+		liveStreamStatus="${printvalue:-0}"
+		if [[ "$liveStreamStatus" == "1" ]]; then
+			echo "	Banner is required for the livestream; refusing to disable."
+			return 0
+		fi
+	  echo "	Disabling banner for group $groupHash"
+	  KEYVALUE="0"
+	fi
+	process_hostlist "bannerStatus" "$KEYVALUE"
+}
+event_group_set_bannerContent() {
+	# Stores the group's banner text.
+	local content="$etcdValue"
+	content="${content//$'\r'/}"
+	content="${content//$'\n'/ }"
+	KEYNAME="/UI/GROUPS/$groupHash/control/bannerContent"; read_etcd_global
+	if [[ "$printvalue" == "$content" ]]; then
+		return 0
+	fi
+	echo "	Setting bannerContent for group $groupHash: $content"
+	local bannerStatus="0"
+	KEYNAME="/UI/GROUPS/$groupHash/control/bannerStatus"; read_etcd_global
+	bannerStatus="${printvalue:-0}"
+	KEYNAME="/UI/GROUPS/$groupHash/control/bannerContent"; KEYVALUE="$content"
+	write_etcd_global
+	# Ensure we refresh the banner status for all clients in this group
+	if [[ "$bannerStatus" == "1" ]]; then
+		process_hostlist "bannerStatus" "1"
+	fi
 }
 
 process_hostlist() {
@@ -289,13 +325,43 @@ event_group_host_reveal() {
     ) &
 }
 event_group_liveStream() {
-	# Turns on group livestreaming
-	# This is still a stub implementation, TBD
+	# Turns group livestreaming on/off.
+	# Livestreaming cannot run without the room banner visible
+	local bannerStatus="0"
+	KEYNAME="/UI/GROUPS/$groupHash/control/bannerStatus"; read_etcd_global
+	bannerStatus="${printvalue:-0}"
 	if [[ "$etcdValue" != "1" ]]; then
-		# disable liveStreaming
-		echo "	Disable livestreaming on this group.."
+		echo "	Disabling livestreaming for group $groupHash.."
+		pkill -f "ug\.sdp"
+		# Clients drop the red notification banner; the content banner is independent and stays.
+		process_hostlist "liveStreamStatus" "0"
+		return 0
 	fi
-	echo "	Enable livestreaming on this group.."
+	echo "	Enabling livestreaming for group $groupHash.."
+	if [[ "$bannerStatus" != "1" ]]; then
+		echo "	Privacy gate: livestream requires a visible banner, enabling it."
+		KEYNAME="/UI/GROUPS/$groupHash/control/bannerStatus"; KEYVALUE="1"; write_etcd_global
+	fi
+	# Banner first so the red notification can stack below it.
+	process_hostlist "bannerStatus" "1"
+	process_hostlist "liveStreamStatus" "1"
+	# The push runs on the server only.
+	if [[ "$hostNameSys" == *"svr"* ]]; then
+		nohup /usr/local/bin/wavelet_livestream.sh >/dev/null 2>&1 &
+	fi
+}
+event_group_set_liveStreamConfig() {
+	# Stores the group's livestream target (URL;API key) for the ffmpeg relay.
+	# Sanitize and skip no-op writes
+	local data="$etcdValue"
+	data="${data//$'\r'/}"; data="${data//$'\n'/ }"
+	KEYNAME="/UI/GROUPS/$groupHash/control/liveStreamData"; read_etcd_global
+	if [[ "$printvalue" == "$data" ]]; then
+		return 0
+	fi
+	echo "	Setting liveStreamData for group $groupHash"
+	KEYNAME="/UI/GROUPS/$groupHash/control/liveStreamData"; KEYVALUE="$data"
+	write_etcd_global
 }
 event_group_input_persist() {
 	# This tells wavelet_init to not reset the default to the static image option on system restart
@@ -564,6 +630,50 @@ event_unblank(){
     echo "	Previous video source is on channel: $channelIndex with source hash: $channelSourceHash"
 	controlPortCmd="capture.data $channelIndex"; netCat "6161" "$controlPortCmd"
 }
+event_host_banner(){
+	# Handles displaying a banner.
+	# The banner content lives on the group key /UI/GROUPS/$groupHash/control/bannerContent
+	echo "	Testing call-in value for bannerStatus: $etcdValue"
+	if [[ "$hostNameSys" == *"svr"* ]]; then
+		exit 0
+	fi
+	# Resolve groupHash; fall back to etcd if the conf has no GROUP_HASH.
+	if [[ -z "$groupHash" ]]; then
+		KEYNAME="/UI/HOSTS/$thisHostHash/groupHash"; read_etcd_global
+		groupHash="$printvalue"
+	fi
+	if [[ "$etcdValue" == "1" ]]; then
+		echo "	Banner ON, activating overlay.."
+		KEYNAME="/HOSTS/$hostNameSys/control/bannerStatus"; KEYVALUE="1"; write_etcd_global
+		updatelocalConfig "bannerStatus"
+		banner_activate
+	else
+		echo "	Banner OFF, deactivating overlay.."
+		KEYNAME="/HOSTS/$hostNameSys/control/bannerStatus"; KEYVALUE="0"; write_etcd_global
+		updatelocalConfig "bannerStatus"
+		banner_deactivate
+	fi
+}
+event_host_liveStream(){
+	# Red livestream notification banner
+	# May be copresent with info banner
+	echo "	Testing call-in value for liveStreamStatus: $etcdValue"
+	if [[ "$hostNameSys" == *"svr"* ]]; then
+		exit 0
+	fi
+	KEYNAME="/HOSTS/$hostNameSys/control/liveStreamStatus"; KEYVALUE="$etcdValue"; write_etcd_global
+	updatelocalConfig "liveStreamStatus"
+	get_swaySocket || return 0
+	if [[ "$etcdValue" == "1" ]]; then
+		echo "	Livestream ON, showing notification banner.."
+		banner_activate
+	else
+		echo "	Livestream OFF, hiding notification banner.."
+		# Set here so the kill works without a prior activate in this process.
+		BANNER_LS_APP_ID="waveletbannerls"
+		swaymsg -s "$swaySocket" "[app_id=\"$BANNER_LS_APP_ID\"] kill" >/dev/null 2>&1
+	fi
+}
 event_relabel(){
 	# Relabel Functionality
 	if [[ "$hostNameSys" != *"svr"* ]]; then
@@ -706,6 +816,8 @@ toggle_userInterface() {
 	# for_window [class="uv"] floating enable, fullscreen enable
 	# Abort the whole toggle if sway is unreachable
 	get_swaySocket || { echo "	ERROR: sway socket unavailable, aborting UI toggle."; return 1; }
+	# Set here so the banner presence checks work without a prior activate in this process.
+	BANNER_APP_ID="waveletbanner"
 	echo "	Checking for running UltraGrid container.."
 	local width; local height; local displayResolution; local noDecoderWindow; local workspace
 	noDecoderWindow=false
@@ -713,7 +825,14 @@ toggle_userInterface() {
 		echo "	Disabling UI functionality on this device.."
 		notify-send -e "UI Disabled"
 		rm -rf "/var/home/wavelet/config/webui.enabled"
-		uiDisable_moveUGWindow
+		if [[ -n "$(banner_find_con_id "$BANNER_APP_ID")" ]]; then
+			# Banner is up: UG is already tiled from banner activation and
+			# must stay that way - fullscreen UV would cover the banner.
+			echo "	Banner active, keeping UltraGrid tiled for it.."
+			pkill -x waybar
+		else
+			uiDisable_moveUGWindow
+		fi
 		swaymsg -s "$swaySocket" '[app_id="org.mozilla.firefox"] kill' 2>/dev/null
 		# Revert to the workspace holding the primary content after disabling UI.
 		if [[ "$hostNameSys" == *"svr"* ]]; then
@@ -748,6 +867,15 @@ toggle_userInterface() {
 		fi
 		uiEnable_moveUGWindow
 		echo "$workspace" > "/var/home/wavelet/config/webui.enabled"
+		# A banner may have killed waybar; UI mode wants the bar back.
+		if ! pidof -x waybar >/dev/null 2>&1; then
+			echo "	Banner had killed waybar, bringing it back.."
+			swaymsg -s "$swaySocket" exec waybar
+		fi
+		# Banner stays in place, refreshed
+		if [[ -n "$(banner_find_con_id "$BANNER_APP_ID")" ]]; then
+			banner_activate
+		fi
 		echo "	Launching web browser on workspace $workspace with args:  /usr/bin/firefox $svrUrl"
 		swaymsg -s "$swaySocket" "workspace $workspace"
 		swaymsg -s "$swaySocket" exec "/usr/bin/firefox $svrUrl"
@@ -2055,6 +2183,152 @@ ug_window_exists(){
 	swaymsg -t get_tree -s "$swaySocket" \
 		| jq -r 'recurse(.nodes[]?, .floating[]?) | select((.app_id == "uv") or (.window_properties.class == "uv")) | .id // empty' \
 		| grep -qx "$1"
+}
+
+banner_find_con_id(){
+	# Find the banner in the sway tree
+	swaymsg -t get_tree -s "$swaySocket" \
+		| jq -r ".. | objects | select(.app_id? == \"$1\") | .id // empty" \
+		| head -n1
+}
+
+banner_render(){
+	# Renders a banner PNG
+	local content="$1" fill="$2" stroke="$3" image="$4"
+	local dims W H CW CH R path
+	dims="$(magick -background none -fill white -pointsize "$BANNER_POINTSIZE" label:"$content" -format "%wx%h" info:)" \
+		|| { echo "	ERR: banner text measurement failed." >&2; return 1; }
+	W="${dims%x*}"; H="${dims#*x}"
+	CW=$(( W + 2*BANNER_PAD ))
+	CH=$(( H + 2*BANNER_PAD ))
+	R="$BANNER_RADIUS"
+	path="path 'M 0,0 L $((CW-R)),0 A $R,$R 0 0 1 $CW,$R L $CW,$((CH-R)) A $R,$R 0 0 1 $((CW-R)),$CH L 0,$CH Z'"
+	magick -size "${CW}x${CH}" xc:none \
+		-fill "$fill" -draw "$path" \
+		-fill none -stroke "$stroke" -strokewidth 4 -draw "$path" \
+		-stroke none -fill white -pointsize "$BANNER_POINTSIZE" -gravity center -annotate +0+0 "$content" \
+		-define png:color-type=6 \
+		"$image" || { echo "	ERR: banner image generation failed." >&2; return 1; }
+	BANNER_WIDTH="$CW"; BANNER_HEIGHT="$CH"
+}
+
+banner_place(){
+	# Waits for a banner window to map and  moves it appropriately.
+	# Must be done in order
+	local appId="$1" x="$2" y="$3" w="$4" h="$5"
+	local conId waited=0 winRect
+	while (( waited < 10 )); do
+		conId="$(banner_find_con_id "$appId")"
+		[[ -n "$conId" ]] && break
+		sleep 1
+		(( waited++ ))
+	done
+	if [[ -z "$conId" ]]; then
+		echo "	ERROR: banner window ($appId) did not appear within ${waited}s."
+		return 1
+	fi
+	swaymsg -s "$swaySocket" "[con_id=$conId] floating enable"    >/dev/null
+	swaymsg -s "$swaySocket" "[con_id=$conId] border none"        >/dev/null
+	swaymsg -s "$swaySocket" "[con_id=$conId] move position $x $y" >/dev/null
+	swaymsg -s "$swaySocket" "[con_id=$conId] resize set $w $h"   >/dev/null
+	swaymsg -s "$swaySocket" "[con_id=$conId] blur disable"       >/dev/null
+	sleep 1
+	winRect="$(swaymsg -s "$swaySocket" -t get_tree \
+		| jq -r ".. | objects | select(.id? == $conId) | \"\(.window_rect.width)x\(.window_rect.height)\"" \
+		| head -n1)"
+	if [[ "$winRect" != "${w}x${h}" ]]; then
+		echo "	Warning: $appId window_rect is ${winRect:-unknown}, re-asserting.."
+		swaymsg -s "$swaySocket" "[con_id=$conId] floating enable"    >/dev/null
+		swaymsg -s "$swaySocket" "[con_id=$conId] border none"        >/dev/null
+		swaymsg -s "$swaySocket" "[con_id=$conId] resize set $w $h"   >/dev/null
+		swaymsg -s "$swaySocket" "[con_id=$conId] blur disable"       >/dev/null
+	fi
+	echo "	Banner $appId placed at $x,$y ${w}x$h (con_id $conId)."
+}
+
+banner_activate(){
+	# Reconfigure swayfx so we can display a transparent image over the UltraGrid window
+	BANNER_IMAGE="/tmp/banner.png"
+	BANNER_LS_IMAGE="/tmp/banner_ls.png"
+	BANNER_APP_ID="waveletbanner"		# group content banner
+	BANNER_LS_APP_ID="waveletbannerls"	# livestream notification banner
+	BANNER_PAD=10
+	BANNER_RADIUS=60
+	BANNER_POINTSIZE=30
+	BANNER_WIDTH=""
+	BANNER_HEIGHT=""
+	get_swaySocket || return 1
+	# swayimg needs a Wayland display
+	export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+	export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+	if [[ "$etcdKey" == *"liveStreamStatus" ]]; then
+		# Livestream path: red notification banner
+		local y=0
+		y="$(swaymsg -s "$swaySocket" -t get_tree \
+			| jq -r ".. | objects | select(.app_id? == \"$BANNER_APP_ID\") | .window_rect.height // empty" \
+			| head -n1)"
+		[[ "$y" =~ ^[0-9]+$ ]] || y=0
+		banner_render "LIVESTREAM RUNNING" "rgba(255, 0, 0, 0.5)" "rgba(255, 0, 0, 0.85)" "$BANNER_LS_IMAGE" || return 1
+		swaymsg -s "$swaySocket" "[app_id=\"$BANNER_LS_APP_ID\"] kill" >/dev/null 2>&1
+		sleep 0.5
+		echo "	Launching livestream banner.."
+		nohup swayimg -a "$BANNER_LS_APP_ID" -S "$BANNER_WIDTH,$BANNER_HEIGHT" -P 0,"$y" \
+			-e 'swayimg.viewer.set_window_background(0x00000000); swayimg.viewer.set_image_background(0x00000000)' \
+			"$BANNER_LS_IMAGE" >/tmp/swayimg_ls.log 2>&1 &
+		banner_place "$BANNER_LS_APP_ID" 0 "$y" "$BANNER_WIDTH" "$BANNER_HEIGHT"
+		return 0
+	fi
+	# Banner path, below the livestream banner if it exists.
+	if [[ ! -f "/var/home/wavelet/config/webui.enabled" ]]; then
+		if pidof -x waybar >/dev/null 2>&1; then
+			echo "	Killing waybar to free the bar strip.."
+			pkill -x waybar
+			sleep 1
+		fi
+		# Fullscreen disable, then tile UltraGrid edge to edge
+		# UltraGrid will override any layer ordering in swayfx if left in fullscreen mode.
+		local ugId
+		ugId="$(find_ug_con_id)" || true
+		if [[ -n "$ugId" ]] && ! ug_window_exists "$ugId"; then
+			echo "	Warning: cached UltraGrid window ID stale, rediscovering.."
+			rm -f "/var/home/wavelet/config/ug_con_id.cache"
+			ugId="$(find_ug_con_id)" || true
+		fi
+		if [[ -n "$ugId" ]]; then
+			swaymsg -s "$swaySocket" "[con_id=$ugId] fullscreen disable" >/dev/null
+			swaymsg -s "$swaySocket" "[con_id=$ugId] floating disable" >/dev/null
+			swaymsg -s "$swaySocket" "[con_id=$ugId] border none" >/dev/null
+		else
+			echo "	WARNING: UltraGrid window not found; banner will show over the desktop."
+		fi
+	fi
+	# Content banner, driven by the group's bannerContent key.
+	local content="WAVELET"
+	KEYNAME="/UI/GROUPS/$groupHash/control/bannerContent"; read_etcd_global
+	content="${printvalue:-WAVELET}"
+	content="${content//$'\r'/}"; content="${content//$'\n'/ }"
+	banner_render "$content" "rgba(26, 86, 219, 0.5)" "rgba(26, 86, 219, 0.85)" "$BANNER_IMAGE" || return 1
+	swaymsg -s "$swaySocket" "[app_id=\"$BANNER_APP_ID\"] kill" >/dev/null 2>&1
+	sleep 0.5
+	echo "	Launching content banner.."
+	nohup swayimg -a "$BANNER_APP_ID" -S "$BANNER_WIDTH,$BANNER_HEIGHT" -P 0,0 \
+		-e 'swayimg.viewer.set_window_background(0x00000000); swayimg.viewer.set_image_background(0x00000000)' \
+		"$BANNER_IMAGE" >/tmp/swayimg.log 2>&1 &
+	banner_place "$BANNER_APP_ID" 0 0 "$BANNER_WIDTH" "$BANNER_HEIGHT" || return 1
+	echo "	Banner active."
+}
+
+banner_deactivate(){
+	# Remove the content banner window
+	# Set here so deactivate works without a prior activate in this process.
+	BANNER_APP_ID="waveletbanner"
+	get_swaySocket || return 0
+	swaymsg -s "$swaySocket" "[app_id=\"$BANNER_APP_ID\"] kill" >/dev/null 2>&1
+	if [[ -f "/var/home/wavelet/config/webui.enabled" ]]; then
+		uiEnable_moveUGWindow
+	else
+		uiDisable_moveUGWindow
+	fi
 }
 
 reapply_ug_window_state(){
