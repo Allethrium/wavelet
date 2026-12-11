@@ -140,6 +140,12 @@ send_keepalive(){
 	systemd-notify "WATCHDOG=1"
 }
 
+write_error_display(){
+	# Record the error state in our healthStatus cache
+	lastHealthWritten="$1"
+	generate_errorDisplay "$1"
+}
+
 note_good(){
 	(( goodCounter++ ))
 	lastGoodLine=$EPOCHSECONDS
@@ -166,7 +172,7 @@ init_switch(){
 	fi
 	if [[ -z "$channelIndex" ]]; then
 		errorMessage="ERR:  Channel Index is null, retrying read then setting to static Image channel as fallback."
-		notify-send -e "$errorMessage" & echo "$errorMessage"
+		notify-send -u critical -r 9000 -t 15000 "$errorMessage" & echo "$errorMessage"
 		KEYNAME="/HOSTS/$hostNameSys/control/channelData"; read_etcd_global; channelIndex="${printvalue%%-*}"
 		if [[ -z "$channelIndex" ]]; then
 			channelIndex=1
@@ -178,7 +184,8 @@ init_switch(){
 	if [[ "$response" == *"400"* ]]; then
 		# 400 Bad Request, means the channelIndex wasn't valid
 		channelIndex=1; netCat
-		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: Invalid Channel Index"; write_etcd_global &
+		lastHealthWritten="ERR: Invalid Channel Index"
+		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="$lastHealthWritten"; write_etcd_global &
 	else
 		echo -e "\033[32m	Switcher initialized, sending channel init!\033[0m" | systemd-cat -t "UltraGrid"
 	fi
@@ -203,13 +210,17 @@ maintenanceTask(){
 		badCounter=0
 		badResetSince=$EPOCHSECONDS
 	fi
-	if (( goodCounter > 100 )); then
-		if [[ "$lastHealthWritten" != "OK" ]]; then
-			KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK"; write_etcd_global &
-			lastHealthWritten="OK"
+	# After 30 seconds of silence since the last error event, restores OK
+	if (( EPOCHSECONDS - lastErrorEvent > 30 )); then
+		# Nothing to do once state is already clean and healthStatus is OK
+		if [[ -n "${errorSince[*]:-}" || "$lastHealthWritten" != "OK" ]]; then
+			if [[ "$lastHealthWritten" != "OK" ]]; then
+				KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK"; write_etcd_global &
+				lastHealthWritten="OK"
+			fi
+			reset_error_state
+			goodCounter=0
 		fi
-		reset_error_state
-		goodCounter=0
 	fi
 }
 
@@ -232,9 +243,16 @@ inputError(){
 			;;
 	esac
 
+	# If this error type has been quiet for >30s, treat the next occurrence as a fresh event
+	if [[ -n "${errorSince[$1]:-}" ]] && (( EPOCHSECONDS - errorLastSeen[$1] > 30 )); then
+		unset "errorSince[$1]"
+		error_stages[$1]=0
+	fi
 	# This is a genuine error event.  Count it toward the burst detection window
 	# so that a sustained flood of real errors still trips the BURST_ERROR state.
 	(( badCounter++ ))
+	lastErrorEvent=$EPOCHSECONDS
+	errorLastSeen[$1]=$EPOCHSECONDS
 	if [[ -z "${errorSince[$1]:-}" ]]; then
 		errorSince["$1"]=$EPOCHSECONDS
 		badResetSince=$EPOCHSECONDS
@@ -271,7 +289,7 @@ inputError(){
 				decoder_checkSubscription
 				;;
 			4)
-				generate_errorDisplay "ERR: $1"
+				write_error_display "ERR: $1"
 				echo -e "\033[32m	Experiencing +15s of error: $1!\033[0m" | systemd-cat -t "UltraGrid"
 				;;
 			5)
@@ -286,7 +304,7 @@ inputError(){
 	send_keepalive
 	if (( badCounter > 50 && burstNotified == 0 )); then
 		burstNotified=1
-		generate_errorDisplay "ERR: ERROR BURST DETECTED"
+		write_error_display "ERR: ERROR BURST DETECTED"
 	fi
 }
 
@@ -365,6 +383,7 @@ switcherError(){
 	# This is called if we get a known switcher error message
 	(( badSwitchCounter++ ))
 	badResetSince=$EPOCHSECONDS
+	lastErrorEvent=$EPOCHSECONDS
 	echo "		Switcher error! remediating.."
 	# we need to "do something here"
 }
@@ -424,6 +443,7 @@ reset_error_state(){
     burstNotified=0
     errorSince=()
     error_stages=()
+    errorLastSeen=()
     systemd-notify "STATUS=Stable"
 }
 
@@ -451,11 +471,13 @@ lastHealthWritten=""
 lastkeepalive=0
 lastGoodLine=$EPOCHSECONDS
 badResetSince=$EPOCHSECONDS
+lastErrorEvent=$EPOCHSECONDS
 lineCount=0
 WATCHDOG_INTERVAL=2
 ROTATE_CHECK_LINES=500
 declare -gA errorSince
 declare -gA error_stages
+declare -gA errorLastSeen
 
 trap 'handle_signal SIGINT'  INT
 trap 'handle_signal SIGTERM' TERM
@@ -504,7 +526,7 @@ while IFS= read -r line <&3; do
 			note_good ;;
 		*WARNING:*Selected*capture*card*was*not*found*)
 			echo -e "\033[33m	UltraGrid is unable to start with bad command line!\033[0m" | systemd-cat -t "UltraGrid"
-			generate_errorDisplay "FTL: BAD ULTRAGRID COMMAND LINE"
+			write_error_display "FTL: BAD ULTRAGRID COMMAND LINE"
 			exit 1
 			;;
 		*\[ug_input\]*Dropping*frame!)
@@ -514,7 +536,7 @@ while IFS= read -r line <&3; do
 		*video*dec*stats*cumulative*)
 			process_fecData "$line" ;;
 		*Error*while*decoding*frame*Invalid*data*found*when*processing*input.)
-			generate_errorDisplay "ERR: MAJOR CODEC ERROR"
+			write_error_display "ERR: MAJOR CODEC ERROR"
 			echo -e "\033[33m	UltraGrid reports corrupted codec data for input stream!\033[0m" | systemd-cat -t "UltraGrid"
 			;;
 		*)

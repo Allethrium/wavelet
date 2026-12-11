@@ -148,10 +148,11 @@ generate_errorDisplay(){
 	# Notify the appliance immediately via etcd.  This MUST NOT block the caller
 	# (the UltraGrid wrapper's main loop), or video output gets disrupted.
 	KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="$1"; write_etcd_global &
-	# Desktop notification, auto-expires after 30s
-	notify-send -u critical -a "Wavelet Error" -r 9000 -t 30000 \
+	# Desktop notification, auto-expires after 15s.
+	# Reuse a fixed replace tag (-r 9000) so repeated errors replace the previous notification instead of stacking.
+	notify-send -u critical -a "Wavelet" -r 9000 -t 15000 \
 		-h string:x-mako-align:center \
-		"WAVELET ERROR" "$1" &
+		"ERROR: $1" &
 }
 
 generate_timer_id(){
