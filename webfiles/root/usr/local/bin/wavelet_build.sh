@@ -192,6 +192,7 @@ event_decoder(){
 	local staticImagePath; local staticImageURL
 	local staticHashPath; local staticHashURL; local groupHash
 	local blankImagePath; local serverCheckSum; local localCheckSum
+	[[ -z "$configFile" ]] && configFile="/var/home/wavelet/config/$hostNameSys.conf"
 	echo "	Looking for config file:  $configFile"
 	if [[ -f "$configFile" ]]; then
 		# Bootstrap already completed, proceed to run
@@ -229,7 +230,11 @@ put /HOSTS/$hostNameSys/control/generateConf \"1\"
 
 "
 		write_etcd_txn "$KEYDATA"
-		sed -i "s/^CLIENT_PROVISION_COMPLETE=.*/CLIENT_PROVISION_COMPLETE=1/" "/etc/wavelet.conf"
+		if grep -q "^CLIENT_PROVISION_COMPLETE=" "/etc/wavelet.conf"; then
+			sed -i "s/^CLIENT_PROVISION_COMPLETE=.*/CLIENT_PROVISION_COMPLETE=1/" "/etc/wavelet.conf"
+		else
+			echo "CLIENT_PROVISION_COMPLETE=1" >> "/etc/wavelet.conf"
+		fi
 	fi
 
 	# Wait for the orchestrator to generate the config file

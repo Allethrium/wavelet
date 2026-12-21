@@ -1229,9 +1229,14 @@ event_change_group(){
    		exit 0
    	fi
    	if [[ -z "$etcdValue" ]]; then
-   		# Restore the host to the primary group because something went wrong, we should get a valid groupHash here.
-   		echo "		No groupHash populated, resetting to server group.."
-		KEYNAME="/GROUPS/$serverHostname"; read_etcd_global; etcdValue="$printvalue"
+   		# Fall back to the group in our local conf (last known good membership);
+   		if [[ -n "$groupHash" ]]; then
+   			echo "		No groupHash in trigger value, restoring conf group membership: $groupHash"
+			etcdValue="$groupHash"
+		else
+   			echo "		No groupHash populated, resetting to server group.."
+			KEYNAME="/GROUPS/$serverHostname"; read_etcd_global; etcdValue="$printvalue"
+		fi
    		# Write the group key back and let the server orchestrator update the UI.
    	fi
 	echo "	Changing client group to hash: $etcdValue"

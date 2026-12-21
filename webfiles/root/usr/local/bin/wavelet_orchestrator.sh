@@ -471,7 +471,11 @@ new_host(){
 		exit 0
 	fi
     # Check group membership
-    hostGroup=""
+    # Prefer the host's conf GROUP_HASH, then its /HOSTS group key.
+    hostGroup="$groupHash"
+    if [[ -z "$hostGroup" ]]; then
+        KEYNAME="/HOSTS/$keyHostName/control/GROUP"; read_etcd_global; hostGroup="$printvalue"
+    fi
     if [[ -z "$hostGroup" ]]; then
 		echo "	Host is not currently a group member, adding to default server group."
 		KEYNAME="/GROUPS/$hostNameSys"; read_etcd_global; hostGroup="$printvalue"
