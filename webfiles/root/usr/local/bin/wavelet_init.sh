@@ -26,9 +26,17 @@ fi
 event_setKeys(){
 	echo "	Populating standard values into etcd."
 	echo "	The last step will trigger the Controller and Reflector functions, bringing the system up."
+	# Re-assert the UIEnable flag so the WebUI survives reboots.
+	local uiEnableValue=""
+	KEYNAME="/UI/HOSTS/$hostHash/control/UIEnable"; read_etcd_global; uiEnableValue="$printvalue"
+	local uiEnableString=""
+	if [[ "$uiEnableValue" == "1" ]]; then
+		uiEnableString="put /UI/HOSTS/$hostHash/control/UIEnable \"1\""
+	fi
 	# Init shouldn't be started before /UI/HOSTS/$hostHash has been populated, therefore mod revisions will be > 0
 	KEYDATA="mod(\"/UI/HOSTS/$hostHash\") > \"0\"
 
+${uiEnableString}
 put uv_videoport \"5004\"
 put uv_audiooport \"5006\"
 put /UI/HOSTS/$hostHash/control/blankStatus \"0\"
