@@ -571,13 +571,21 @@ event_reset(){
 	fi
 }
 updatelocalConfig(){
-	# Takes input ARG=$KEYVALUE
+	# Takes input ARG=$KEYNAME, value in $KEYVALUE
+	local confKey="$1"
 	configFile="/var/home/wavelet/config/$hostNameSys.conf"
-	if grep -q "export $1=" "$configFile"; then
-		# this command needs to replace the entire line
-		sed -i "/^export $1=/c\export $1=$KEYVALUE" "$configFile"
+	local safeValue="${KEYVALUE//$'\n'/}"
+	safeValue="${safeValue//$'\r'/}"
+	safeValue="${safeValue//\"/}"
+	if grep -q "^export $confKey=" "$configFile"; then
+		# Replace the entire line
+		local tmpFile; tmpFile="$(mktemp)"
+		grep -v "^export $confKey=" "$configFile" > "$tmpFile"
+		echo "export $confKey=\"$safeValue\"" >> "$tmpFile"
+		cat "$tmpFile" > "$configFile"
+		rm -f "$tmpFile"
 	else
-		echo -e "export $1=$KEYVALUE" >> "$configFile"
+		echo "export $confKey=\"$safeValue\"" >> "$configFile"
 	fi
 }
 # Blank functionality
