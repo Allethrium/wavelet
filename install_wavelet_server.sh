@@ -692,12 +692,10 @@ build_image(){
 	echo "	Building ESP partition.."
 	populate_esp "$esp_img" "$base_iso" || return 1
 	# LIVE is always gpt3 (CONF=1, ESP=2, LIVE=3, OFFLINE=4)
-	# STANDALONE provisions on an isolated network with no DHCP server, so pin a
-	# static IP in the live env rather than timing out on DHCP in grub.cfg
-	local live_karg=""
+	local live_karg="ip=${SVR_IP}::${SVR_GW}:${SUBNET:-255.255.255.0}:svr.${DOMAIN:-wavelet.allethrium}::none:${EXT_DNS:-$SVR_GW}"
 	if [[ "$DEPLOYMENT_MODE" == "STANDALONE" ]]; then
 		scan_external_dns
-		live_karg="ip=192.168.1.32::192.168.1.1:255.255.255.0:svr::none:${EXT_DNS} wavelet_ext_dns=${EXT_DNS}"
+		live_karg+=" wavelet_ext_dns=${EXT_DNS}"
 	fi
 	write_grub_cfg "$live_img" "gpt3" "$live_karg" || return 1
 	# Overwrite the stub grub.cfg with our custom one.
