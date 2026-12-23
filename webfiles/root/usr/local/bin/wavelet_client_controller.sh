@@ -833,6 +833,8 @@ toggle_userInterface() {
 		echo "	Disabling UI functionality on this device.."
 		notify-send -e "UI Disabled"
 		rm -rf "/var/home/wavelet/config/webui.enabled"
+		# Clear the launch rate-limit stamp so a quick disable/enable cycle re-launches promptly.
+		rm -f "/var/home/wavelet/config/webui_launch.stamp"
 		if [[ -n "$(banner_find_con_id "$BANNER_APP_ID")" ]]; then
 			# Banner is up: UG is already tiled from banner activation and
 			# must stay that way - fullscreen UV would cover the banner.
@@ -884,9 +886,24 @@ toggle_userInterface() {
 		if [[ -n "$(banner_find_con_id "$BANNER_APP_ID")" ]]; then
 			banner_activate
 		fi
-		echo "	Launching web browser on workspace $workspace with args:  /usr/bin/firefox $svrUrl"
-		swaymsg -s "$swaySocket" "workspace $workspace"
-		swaymsg -s "$swaySocket" exec "/usr/bin/firefox $svrUrl"
+		# Only ever launch one browser
+		local existingBrowser; local launchStampFile="/var/home/wavelet/config/webui_launch.stamp"
+		local lastLaunch=0; local nowEpoch; nowEpoch="$(date +%s)"
+		existingBrowser="$(banner_find_con_id "org.mozilla.firefox")"
+		if [[ -f "$launchStampFile" ]]; then
+			lastLaunch="$(cat "$launchStampFile" 2>/dev/null)"
+			[[ "$lastLaunch" =~ ^[0-9]+$ ]] || lastLaunch=0
+		fi
+		if [[ -n "$existingBrowser" ]]; then
+			echo "	Web browser already running (con $existingBrowser), not launching a duplicate."
+		elif (( nowEpoch - lastLaunch < 20 )); then
+			echo "	Browser launch already in progress (${nowEpoch}s - ${lastLaunch}s < 20s), skipping duplicate."
+		else
+			echo "$nowEpoch" > "$launchStampFile"
+			echo "	Launching web browser on workspace $workspace with args:  /usr/bin/firefox $svrUrl"
+			swaymsg -s "$swaySocket" "workspace $workspace"
+			swaymsg -s "$swaySocket" exec "/usr/bin/firefox $svrUrl"
+		fi
 	fi
 }
 toggle_screencast(){
