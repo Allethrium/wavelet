@@ -1,6 +1,6 @@
 # This file aims to provide a usable base CoreOS image that runs Server tasks.
 # ignition:
-# version: 3.5.0
+# version: 3.6.0
 ---
 variant: fcos
 version: 1.7.0

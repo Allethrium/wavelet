@@ -2,7 +2,7 @@
 # then install CoreOS to the client machine hard drive with decoder.ign
 # NOTE - it will overwrite any existing hard drives, and won't ask permission!
 # ignition:
-# version: 3.5.0
+# version: 3.6.0
 ---
 variant: fcos
 version: 1.7.0

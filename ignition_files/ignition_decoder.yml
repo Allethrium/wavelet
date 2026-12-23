@@ -3,7 +3,7 @@
 # Always boots as PXE client from wavelet server
 # Default mode is a decoder
 # ignition:
-# version: 3.5.0
+# version: 3.6.0
 ---
 variant: fcos
 version: 1.7.0
