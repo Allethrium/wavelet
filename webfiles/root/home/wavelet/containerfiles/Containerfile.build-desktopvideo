@@ -13,12 +13,15 @@ ARG LAYER_MODE=bootc
 
 FROM ${REGISTRY}/${BASE_TAG}:latest
 
+# Re-declaration of bootc args
+ARG LAYER_MODE=bootc
+
 RUN if [ "$LAYER_MODE" = "bootc" ]; then \
         dnf install -y kernel-devel-matched gcc make elfutils-libelf-devel \
-                       dkms rpm-build cpio file tar; \
+                       dkms rpm-build cpio file tar xz; \
     else \
         rpm-ostree install -y kernel-devel-matched gcc make elfutils-libelf-devel \
-                            dkms rpm-build cpio file tar; \
+                            dkms rpm-build cpio file tar xz; \
     fi
 
 COPY scripts/build_decklink_kmod.sh /tmp/build_decklink_kmod.sh

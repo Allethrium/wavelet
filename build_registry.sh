@@ -787,7 +787,7 @@ build_desktopvideo_rpm(){
     podman rmi -f "localhost/$image_name" >/dev/null 2>&1 || true
     cp "$output_dir"/kmod-decklink-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
     cp "$output_dir"/desktopvideo-userspace-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
-    ls -la "$cf_dir"/{kmod-decklink,desktopvideo-userspace}-*.rpm 2>/dev/null \
+    ls -la "$cf_dir/rpms"/{kmod-decklink,desktopvideo-userspace}-*.rpm 2>/dev/null \
         || echo -e "${RED}No DeckLink RPMs produced${NC}"
 }
 

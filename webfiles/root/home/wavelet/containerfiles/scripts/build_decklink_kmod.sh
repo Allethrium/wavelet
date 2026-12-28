@@ -47,8 +47,7 @@ KDIR="/usr/src/kernels/$KERNEL_VERSION"
     exit 1
 }
 
-VENDOR_MODULES=(blackmagic blackmagic_io snd_blackmagic_io)
-DKMS_MODULE="blackmagic"
+
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -85,32 +84,54 @@ vendor_rpm="$(find "$EXTRACT" -name 'desktopvideo-*.x86_64.rpm' ! -name '*gui*' 
 # Extract the vendor payload (do NOT run its scripts).
 (cd "$PAYLOAD" && rpm2cpio "$vendor_rpm" | cpio -idm --quiet)
 
-dv_version="$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$vendor_rpm" 2>/dev/null || true)"
-[[ -n "$dv_version" ]] || dv_version="${DESKTOPVIDEO_VERSION:-0}"
-echo "[decklink] driver version: $dv_version"
+# Informational only - the packaging version is taken from dkms.conf below
+# (the RPM RELEASE "a3" would produce "16.6-a3", illegal in an RPM Version).
+vendor_rpm_version="$(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$vendor_rpm" 2>/dev/null || true)"
+echo "[decklink] vendor RPM version: $vendor_rpm_version"
 
-dkms_conf="$(find "$PAYLOAD" -name dkms.conf -print -quit 2>/dev/null || true)"
-[[ -n "$dkms_conf" ]] || {
+# The vendor RPM ships TWO DKMS trees (blackmagic and blackmagic-io), each
+# with its own dkms.conf.  Iterate all of them.
+dkms_confs="$(find "$PAYLOAD" -name dkms.conf -print | sort)"
+[[ -n "$dkms_confs" ]] || {
     echo "FATAL: vendor RPM contained no dkms.conf - this is not the driver package." >&2
     exit 1; }
 
-srcdir="$(dirname "$dkms_conf")"
-echo "[decklink] DKMS source: ${srcdir#$PAYLOAD}"
-
 export KERNEL_VERSION
-dkms_status=0
-dkms add    -m "$DKMS_MODULE" -v "$dv_version" -p "$srcdir" >/dev/null 2>&1 || true
-dkms build  -m "$DKMS_MODULE" -v "$dv_version" -k "$KERNEL_VERSION" || dkms_status=$?
+dkms_version=""
+while IFS= read -r dkms_conf; do
+    srcdir="$(dirname "$dkms_conf")"
+    # Module name and version comes from dkms.conf, NOT from the RPM
+    # VERSION-RELEASE the RPM says "16.6-a3" but dkms.conf says "16.6a3",
+    m_name="$(sed -n 's/^PACKAGE_NAME="\([^"]*\)".*/\1/p' "$dkms_conf" | head -n1)"
+    m_ver="$(sed -n 's/^PACKAGE_VERSION="\([^"]*\)".*/\1/p' "$dkms_conf" | head -n1)"
+    [[ -n "$m_name" && -n "$m_ver" ]] || {
+        echo "FATAL: cannot parse PACKAGE_NAME/PACKAGE_VERSION from $dkms_conf" >&2
+        exit 1; }
+    sed -i '/^POST_BUILD=/d; /^POST_INSTALL=/d' "$dkms_conf"
+    dst="/usr/src/${m_name}-${m_ver}"
+    rm -rf "$dst"
+    cp -a "$srcdir" "$dst"
+    echo "[decklink] DKMS source: ${srcdir#$PAYLOAD} -> $dst"
+    if ! dkms add -m "$m_name" -v "$m_ver"; then
+        echo "FATAL: dkms add failed for $m_name/$m_ver" >&2
+        exit 1
+    fi
+    if ! dkms build -m "$m_name" -v "$m_ver" -k "$KERNEL_VERSION"; then
+        echo "[decklink] WARN: dkms build failed against $KERNEL_VERSION." >&2
+        echo "[decklink]        If this is an IBT/CET failure, note that ibt=off is a" >&2
+        echo "[decklink]        RUNTIME karg - it does not affect the build.  See the" >&2
+        echo "[decklink]        overlay containerfile for the image kargs requirement." >&2
+        exit 1
+    fi
+    dkms_modules+=("$m_name:$m_ver")
+    # RPM version for the kmod/userspace packages
+    [[ -n "$dkms_version" ]] || dkms_version="$m_ver"
+done <<< "$dkms_confs"
 
-if (( dkms_status != 0 )); then
-    echo "[decklink] WARN: dkms build failed against $KERNEL_VERSION." >&2
-    echo "[decklink]        If this is an IBT/CET failure, note that ibt=off is a" >&2
-    echo "[decklink]        RUNTIME karg - it does not affect the build.  See the" >&2
-    echo "[decklink]        overlay containerfile for the image kargs requirement." >&2
-    exit 1
-fi
-
-built_tree="/var/lib/dkms/$DKMS_MODULE/$dv_version"
+(( ${#dkms_modules[@]} > 0 )) || { echo "FATAL: no DKMS modules registered." >&2; exit 1; }
+# Re-derive the packaging version from dkms.conf (see comment above).
+dv_version="$dkms_version"
+echo "[decklink] packaging version: $dv_version"
 mod_dir="$WORK/mod"
 mkdir -p "$mod_dir/lib/modules/$KERNEL_VERSION/extra"
 
@@ -128,14 +149,25 @@ sign_file="/usr/src/kernels/$KERNEL_VERSION/scripts/sign-file"
 openssl x509 -inform DER -in "$MOK_DER" -outform PEM -out "$WORK/mok.pem" || exit 1
 
 found=0
-for m in "${VENDOR_MODULES[@]}"; do
-    # dkms build output is uncompressed, and a compressed .ko cannot be signed.
-    ko="$(find "$built_tree" -name "${m}.ko" -print -quit 2>/dev/null || true)"
-    if [[ -n "$ko" ]]; then
-        install -D -m 0644 "$ko" "$mod_dir/lib/modules/$KERNEL_VERSION/extra/${m}.ko"
+for entry in "${dkms_modules[@]}"; do
+    m_name="${entry%%:*}"; m_ver="${entry##*:}"
+    built_tree="/var/lib/dkms/$m_name/$m_ver"
+    # Module names use hyphens (blackmagic-io, snd_blackmagic-io)
+    while IFS= read -r ko; do
+        m="$(basename "$ko")"; m="${m%.ko.xz}"; m="${m%.ko}"
         signed="$mod_dir/lib/modules/$KERNEL_VERSION/extra/${m}.ko"
+        if [[ "$ko" == *.xz ]]; then
+            xz -dc "$ko" > "$signed" || exit 1
+        else
+            install -D -m 0644 "$ko" "$signed" || exit 1
+        fi
         "$sign_file" sha256 "$MOK_PRIV" "$WORK/mok.pem" "$signed" || exit 1
-        echo "[decklink] signed ${m}.ko"
+        # Hard-verify the appended signature actually exists.
+        if [[ "$(modinfo -F sig_id "$signed" 2>/dev/null)" != "PKCS#7" ]]; then
+            echo "FATAL: ${m}.ko not signed after sign-file." >&2
+            exit 1
+        fi
+        echo "[decklink] signed ${m}.ko (sig_id PKCS#7 verified)"
         # Refuse to package a module that cannot load on this kernel.
         # vermagic is "<release> SMP mod_unload .." - only field 1 is the release.
         vm="$(modinfo -F vermagic "$signed" 2>/dev/null | awk '{print $1}')"
@@ -145,9 +177,7 @@ for m in "${VENDOR_MODULES[@]}"; do
         fi
         echo "[decklink] built ${m}.ko (vermagic $vm OK)"
         found=$((found+1))
-    else
-        echo "[decklink] note: ${m}.ko not produced by this driver version"
-    fi
+    done < <(find "$built_tree" \( -name '*.ko' -o -name '*.ko.xz' \) -type f 2>/dev/null)
 done
 (( found > 0 )) || { echo "FATAL: no modules built." >&2; exit 1; }
 
@@ -162,12 +192,24 @@ License:        Proprietary
 URL:            https://www.blackmagicdesign.com/support/download/
 Source0:        kmod-decklink-%{version}.tar
 
-# Ensure kernel version  consistency
-Requires:       kernel = $KERNEL_VERSION
+# rpmbuild's find-debuginfo rewrites .ko files and destroys the appended PKCS#7 MOK signature
+# brp-strip would also touch them
+%define _binary_debuginfo_exclude /lib/modules/*
+%define __brp_strip %{nil}
+
+# Ensure kernel version consistency.  Use the kernel-core-uname-r virtual
+# provides (full uname incl. arch): a literal `Requires: kernel = <uname>`
+# compares the arch suffix as part of the EVR and never matches, because
+# FCOS/bootc images carry no `kernel` meta package either.
+Requires:       kernel-core-uname-r = $KERNEL_VERSION
 
 %description
-Blackmagic DeckLink modules ($(${VENDOR_MODULES[0]} ${VENDOR_MODULES[1]} ${VENDOR_MODULES[2]})),
+Blackmagic DeckLink modules (blackmagic, blackmagic-io, snd_blackmagic-io),
 rebuilt against kernel $KERNEL_VERSION from the vendor Desktop Video DKMS source.
+
+%install
+mkdir -p %{buildroot}
+tar -xf "%{_sourcedir}/kmod-decklink-%{version}.tar" -C %{buildroot}
 
 %files
 %defattr(-,root,root,-)
@@ -177,6 +219,9 @@ rebuilt against kernel $KERNEL_VERSION from the vendor Desktop Video DKMS source
 /bin/true
 SPEC
 
+# rpmbuild only sees sources staged under _topdir/SOURCES.
+mkdir -p "$WORK/rpmk/SOURCES"
+install -m 0644 "$WORK/kmod.tar" "$WORK/rpmk/SOURCES/kmod-decklink-${dv_version}.tar"
 rpmbuild --define "_topdir $WORK/rpmk" --define "_tmppath $WORK/tmpk" \
          -bb "$WORK/kmod.spec"
 cp "$(find "$WORK/rpmk" -name 'kmod-decklink-*.rpm' | head -1)" "$OUTPUT_DIR/"
@@ -189,11 +234,11 @@ mkdir -p "$USER"
     --exclude='./usr/lib/systemd/system/DesktopVideoHelper.service' \
     .) | (cd "$USER" && tar -xf -)
 
-# vendor udev rules
+# vendor udev rules - stage under /usr/lib
 if [[ -f "$USER/etc/udev/rules.d/55-blackmagic.rules" ]]; then
-    mkdir -p "$USER/lib/udev/rules.d"
+    mkdir -p "$USER/usr/lib/udev/rules.d"
     install -m 0644 "$USER/etc/udev/rules.d/55-blackmagic.rules" \
-        "$USER/lib/udev/rules.d/55-blackmagic.rules"
+        "$USER/usr/lib/udev/rules.d/55-blackmagic.rules"
     rm -f "$USER/etc/udev/rules.d/55-blackmagic.rules"
     echo "[decklink] moved udev rules to /usr/lib/udev/rules.d (image-managed)"
 fi
@@ -214,8 +259,12 @@ Requires:       kmod-decklink = ${dv_version}
 %description
 Userspace half of Blackmagic Desktop Video: libDeckLinkAPI, DesktopVideoHelper,
 firmware blobs, udev rules.  Repackaged from the vendor RPM with the DKMS
-%post scripts and the /usr/src tree removed, because on an image-mode OS the
-module is built at IMAGE BUILD time against a pinned kernel.
+post-install scripts and the /usr/src tree removed, because on an image-mode
+OS the module is built at IMAGE BUILD time against a pinned kernel.
+
+%install
+mkdir -p %{buildroot}
+tar -xf "%{_sourcedir}/desktopvideo-userspace-%{version}.tar" -C %{buildroot}
 
 %files
 %defattr(-,root,root,-)
@@ -223,13 +272,15 @@ module is built at IMAGE BUILD time against a pinned kernel.
 %{_libdir}/blackmagic
 %{_bindir}/DesktopVideoUpdateTool
 %{_bindir}/BlackmagicFirmwareUpdater
-%{_libdir}/udev/rules.d/55-blackmagic.rules
+%{_prefix}/lib/udev/rules.d/55-blackmagic.rules
 %{_mandir}/man1/*
 
 %posttrans
 /bin/true
 SPEC
 
+mkdir -p "$WORK/rpmu/SOURCES"
+install -m 0644 "$WORK/user.tar" "$WORK/rpmu/SOURCES/desktopvideo-userspace-${dv_version}.tar"
 rpmbuild --define "_topdir $WORK/rpmu" --define "_tmppath $WORK/tmpu" \
          --define '_unpackaged_files_terminate_build 0' \
          -bb "$WORK/user.spec"
@@ -252,6 +303,5 @@ cat <<'NOTE'
   2. IBT/CET.  Vendor ReadMe "Known Issues": on Intel 11th-gen+ with kernels
      >= 5.18 (Fedora 40+) this module fails to load with
      "Missing ENDBR" / "kernel BUG at arch/x86/kernel/cet.c:102" unless the
-     kernel command line carries  ibt=off.  That is a deployment karg, so it
-     belongs in the image kargs, not in this script.
+     kernel command line carries the karg ibt=off.
 NOTE
