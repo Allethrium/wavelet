@@ -177,6 +177,9 @@ configure_ignition(){
 		ignition_server.yml
 		ignition_decoder.yml
 		ca.crt
+		MOK.der
+		# STANDALONE builds the DeckLink layer locally and needs the private key.
+		MOK.priv
 	)
 	local bin_files=(
     	bin/wavelet_install_packages.sh
@@ -203,6 +206,17 @@ configure_ignition(){
 		LAN) cp "/mnt/conf/ignition_server.yml" "$scratchDir/server_custom.yml"; lan_deployment;;
 		*) echo "	ERR: No deployment mode specified!  Failing installation."; exit 0;;
 	esac
+	# We must have MOK.der in the conf file
+	if [[ ! -f "$scratchDir/MOK.der" ]]; then
+		echo -e "${RED}	ERROR: MOK.der missing from CONF.  Regenerate the install media.${NC}" >&2
+		exit 1
+	fi
+	# MOK enrollment password.
+	if [[ -z "${MOK_PASSWORD:-}" ]]; then
+		echo -e "${RED}	ERROR: MOK_PASSWORD not set in installer conf - defaulting to 'testlab123'.
+	This is the MokManager prompt password on every provisioned host; set MOK_PASSWORD= properly.${NC}" >&2
+		MOK_PASSWORD="testlab123"
+	fi
 	# Common ignition blocks shared between all variants
 	init_users_yaml
 	users=("wavelet-root" "wavelet")
@@ -292,6 +306,10 @@ configure_ignition(){
 		USE_BOOTC=$USE_BOOTC
 		UNATTENDED_INSTALL=0
 		DEPLOYMENT_MODE=$DEPLOYMENT_MODE
+		# MokManager enrollment password
+		MOK_PASSWORD="$MOK_PASSWORD"
+		# Optional Blackmagic DeckLink layer.
+		ENABLE_BLACKMAGIC=${ENABLE_BLACKMAGIC:-0}
 	EOF
 	echo "	Generating wavelet_keys.csv.."
 	resolvContent="nameserver ${SVR_IP}"
@@ -438,7 +456,6 @@ generate_user_yaml(){
 	sed -i "s|USERNAMEGOESHERE|$name|" "${user_yaml}"
 	sed -i "s|USERHOMEDIR|$name|" "${user_yaml}"
 }
-
 
 standalone_deployment(){
 	# The server will download everything from the internet in the next stage.

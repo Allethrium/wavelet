@@ -1,0 +1,33 @@
+#	Builds the Blackmagic DeckLink RPMs.
+#
+#	Built FROM the client overlay
+#   The vendor RPM cannot be used directly.
+#	its %post runs `dkms install` against `uname -r`, which in a container is
+#	the build host's kernel, and /lib/modules is read-only on an image-mode OS.
+#	Emits kmod-decklink + desktopvideo-userspace into /output/rpms.
+#	Driver tarball is placed in vendor/ by hand; it is never downloaded here.
+
+ARG REGISTRY=localhost:5000
+ARG BASE_TAG=coreos_overlay_client_bootc
+ARG LAYER_MODE=bootc
+
+FROM ${REGISTRY}/${BASE_TAG}:latest
+
+RUN if [ "$LAYER_MODE" = "bootc" ]; then \
+        dnf install -y kernel-devel-matched gcc make elfutils-libelf-devel \
+                       dkms rpm-build cpio file tar; \
+    else \
+        rpm-ostree install -y kernel-devel-matched gcc make elfutils-libelf-devel \
+                            dkms rpm-build cpio file tar; \
+    fi
+
+COPY scripts/build_decklink_kmod.sh /tmp/build_decklink_kmod.sh
+COPY vendor/ /tmp/vendor/
+
+# MOK key and cert are build secrets - never committed to an image layer.
+RUN --mount=type=secret,id=mok_priv \
+    --mount=type=secret,id=mok_der \
+    chmod +x /tmp/build_decklink_kmod.sh && \
+    mkdir -p /output/rpms && \
+    /tmp/build_decklink_kmod.sh --vendor /tmp/vendor --output-dir /output/rpms && \
+    rm -rf /tmp/vendor

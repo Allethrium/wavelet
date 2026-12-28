@@ -892,6 +892,11 @@ generate_decoder_ignition
 
 # These two steps require the subshell processes to have completed
 cp "/etc/ipa/ca.crt" "/var/home/wavelet/http/ignition"
+# MOK certificate, this serves the client machines during their provisioning process.
+if [[ -f "/var/lib/blackmagic/MOK.der" ]]; then
+	cp "/var/lib/blackmagic/MOK.der" "/var/home/wavelet/http/ignition/"
+	sha256sum "/var/home/wavelet/http/ignition/MOK.der" | awk '{print $1}' > "/var/home/wavelet/http/ignition/MOK.der.sha256"
+fi
 
 # Set PXE_COMPLETE=1 flag in wavelet.conf only after successful completion
 echo "PXE_COMPLETE=1" >> "/etc/wavelet.conf"

@@ -46,7 +46,7 @@ RUN curl -o /etc/yum.repos.d/swayfx.repo https://copr.fedorainfracloud.org/coprs
             https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-${FCOS_VERSION}.noarch.rpm && \
     dnf install -y --allowerasing /tmp/ffmpeg.rpm /tmp/ffmpeg-libs.rpm && \
     dnf install -y openh264 && \
-    dnf install -y wget fontawesome-fonts-all wl-clipboard nnn mako swayfx swayimg bemenu rofi-wayland lxsession nfs-utils \
+    dnf install -y mokutil wget fontawesome-fonts-all wl-clipboard nnn mako swayfx swayimg bemenu rofi-wayland lxsession nfs-utils \
             xwayland-run waybar chrony foot vim powerline powerline-fonts vim-powerline greetd \
             NetworkManager-wifi iw wireless-regdb wpa_supplicant nfs-utils \
             avahi nss-mdns rdma freeipa-client haveged rng-tools \
@@ -82,20 +82,6 @@ RUN curl -fL --retry 5 --retry-delay 3 \
     install -m 0755 /tmp/etcd /tmp/etcdctl /tmp/etcdutl /usr/bin/ && \
     rm -f /tmp/etcd-${ETCD_VER}-linux-amd64.tar.gz
 
-# TODO(bootc): AJA / DeckLink capture card support.
-# Blackmagic DeckLink ships a binary RPM (no Fedora package); AJA provides
-# a driver tarball.  When added: install the kmod packages HERE (above,
-# before dnf clean all) and ensure dracut picks the modules into the
-# initramfs via the drivers line below (add '--add-drivers "aja blackmagic"').
-
-# Bake the initramfs: regenerates with the full package set present in the
-# image (plymouth, firmware, kmods).  This is the bootc equivalent of the
-# old runtime 'rpm-ostree initramfs enable'.
-# NOTE: verified 2026-10: bootc 1.16.13 (fedora-coreos:next) has NO
-# 'bootc initramfs' subcommand yet - the dracut invocation is the primary
-# path.  --no-hostonly so the initramfs is machine-independent (it is baked
-# once and deployed to many different hosts); plymouth explicitly added.
-# TODO: switch to 'bootc initramfs --enable' when upstream ships it.
 RUN KERNELVER=$(ls /usr/lib/modules | head -n1) && \
     dracut --no-hostonly --add "plymouth" \
         --force /usr/lib/modules/${KERNELVER}/initramfs.img ${KERNELVER}

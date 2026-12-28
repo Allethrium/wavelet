@@ -1,0 +1,32 @@
+#	OPTIONAL Blackmagic DeckLink layer.  Built by build_registry.sh only when
+#	the wavelet config sets ENABLE_BLACKMAGIC=1.
+#
+#	Built FROM the client overlay, same as the server layer.  Installs only -
+#	the RPMs come from Containerfile.build-desktopvideo via rpms/.
+
+ARG REGISTRY=localhost:5000
+ARG BASE_TAG=coreos_overlay_client_bootc
+ARG LAYER_MODE=bootc
+
+FROM ${REGISTRY}/${BASE_TAG}:latest
+
+ARG LAYER_MODE
+
+COPY rpms/kmod-decklink-*.rpm          /tmp/kmod-decklink.rpm
+COPY rpms/desktopvideo-userspace-*.rpm /tmp/desktopvideo-userspace.rpm
+
+# kmod-decklink pins `Requires: kernel = <kver>` at build time, so a kernel
+# mismatch fails here rather than at client boot.
+RUN if [ "$LAYER_MODE" = "bootc" ]; then \
+        dnf install -y /tmp/kmod-decklink.rpm /tmp/desktopvideo-userspace.rpm && \
+        rm -f /tmp/kmod-decklink.rpm /tmp/desktopvideo-userspace.rpm && \
+        dnf clean all && \
+        KERNELVER=$(ls /usr/lib/modules | head -n1) && \
+        dracut --no-hostonly --add "plymouth" \
+            --add-drivers "blackmagic blackmagic_io snd_blackmagic_io" \
+            --force /usr/lib/modules/${KERNELVER}/initramfs.img ${KERNELVER}; \
+    else \
+        rpm-ostree install -y /tmp/kmod-decklink.rpm /tmp/desktopvideo-userspace.rpm && \
+        rm -f /tmp/kmod-decklink.rpm /tmp/desktopvideo-userspace.rpm && \
+        ostree container commit; \
+    fi

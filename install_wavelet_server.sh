@@ -195,6 +195,7 @@ parse_config_file() {
 			DEPLOYMENT_MODE) DEPLOYMENT_MODE="$value" ;;
 			ROOT_PASSWORD) ROOT_PASSWORD="$value" ;;
 			WAVELET_PASSWORD) WAVELET_PASSWORD="$value" ;;
+			MOK_PASSWORD) MOK_PASSWORD="$value" ;;
 			DOMAIN) domain="$value" ;;
 			SVR_IP|SERVER_IP) svr_ip="$value" ;;
 			SVR_GW|SERVER_GATEWAY) svr_gw="$value" ;;
@@ -213,6 +214,7 @@ parse_config_file() {
 			PATCH_MODE) patchMode="$value" ;;
 			UG_BUILD_TYPE|UGDEV) dev_flag="DEV" ;;
 			USE_BOOTC) USE_BOOTC="$value" ;;
+			ENABLE_BLACKMAGIC) ENABLE_BLACKMAGIC="$value" ;;
 		esac
 	done < "$config_file"
 }
@@ -265,6 +267,13 @@ populate_conf(){
 	# The CA must be in CONF
 	if [[ -f "$CAcert" ]]; then
 		mcopy -i "$conf_img" -s "$CAcert" ::/
+	fi
+	# Generate MOK for this deployment only as we are in standalone mode
+	if [[ -f "$MOKder" ]]; then
+		mcopy -i "$conf_img" -s "$MOKder" ::/
+		if [[ "$DEPLOYMENT_MODE" == "STANDALONE" && -f "$MOKpriv" ]]; then
+			mcopy -i "$conf_img" -s "$MOKpriv" ::/
+		fi
 	fi
 	return 0
 }
@@ -475,6 +484,10 @@ save_registry_images(){
         "radiusd"
         "php-fpm-redis"
     )
+    if [[ "${ENABLE_BLACKMAGIC:-0}" == "1" ]]; then
+        built_images+=("coreos_overlay_client${overlay_suffix}_decklink")
+        echo "	ENABLE_BLACKMAGIC=1 - staging DeckLink overlay layer for clients."
+    fi
     local failed=0
     echo "	Saving base images as OCI archives.."
     for name in "${images[@]}"; do
@@ -1004,6 +1017,27 @@ fi
 
 DEPLOYMENT_MODE="$(echo "${DEPLOYMENT_MODE:-STANDALONE}" | tr '[:lower:]' '[:upper:]')"
 
+# The MOK enrollment password rides in /etc/wavelet.conf
+if [[ -z "${MOK_PASSWORD:-}" ]]; then
+	MOK_PASSWORD="testlab123"
+	echo -e "${RED}	NOTE: MOK_PASSWORD not defined in the config file - defaulting to 'testlab123'.${NC}"
+fi
+echo -e "	MOK_PASSWORD is required on *every* provisioned host: on first boot each machine
+	shows a blue MokManager screen asking to confirm Secure Boot key enrollment.
+	The engineer types this password there (once per machine): ${GREEN}$MOK_PASSWORD${NC}"
+# ENABLE_BLACKMAGIC rides in the generated /etc/wavelet.conf so the first-boot
+# installers (wavelet_install_packages.sh) select the DeckLink overlay layer.
+if [[ -z "${ENABLE_BLACKMAGIC:-}" ]]; then
+	ENABLE_BLACKMAGIC=0
+fi
+if [[ "$ENABLE_BLACKMAGIC" == "1" ]]; then
+	echo -e "	${GREEN}ENABLE_BLACKMAGIC=1 - DeckLink overlay layer enabled.${NC} Clients will be"
+	echo "	 provisioned from the coreos_overlay_client DeckLink image; the MOK on the"
+	echo "	 CONF partition enrolls its module signing key under Secure Boot."
+else
+	echo "	 DeckLink layer not enabled (ENABLE_BLACKMAGIC != 1) - standard overlays only."
+fi
+
 # Test for required options from either the configFile or direct args.
 if [[ ${#requiredOptions[@]} -gt 0 ]]; then
 	for opt in "${requiredOptions[@]}"; do
@@ -1052,6 +1086,14 @@ if [[ "$DEPLOYMENT_MODE" == "FULL" ]] || [[ "$DEPLOYMENT_MODE" == "LAN" ]]; then
 	CAcert="$HOME/.config/var/ssl/certs/ca.crt"
 	if [[ -f "$CAcert" ]]; then
 		cp -f "$CAcert" "ignition_files/ca.crt"
+	fi
+	# DeckLink MOK, same route as the CA.
+	mok_dir="$HOME/.config/var/ssl/mok"
+	MOKder="$mok_dir/MOK.der"
+	MOKpriv="$mok_dir/MOK.priv"
+	if [[ -f "$MOKder" ]]; then
+		cp -f "$MOKder" "ignition_files/MOK.der"
+		[[ "$DEPLOYMENT_MODE" == "STANDALONE" && -f "$MOKpriv" ]] && cp -f "$MOKpriv" "ignition_files/MOK.priv"
 	fi
 	coreos_installer || exit 1
 else

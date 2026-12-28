@@ -105,6 +105,7 @@ Both produce the same result. This guide shows the **config file** way.
    | Line | What it means | Example |
    |------|---------------|---------|
    | `PASSWORD=` | The login password for the Wavelet system | `PASSWORD=myStrongPassword1` |
+   | `MOK_PASSWORD=` | The password to type at the blue **MokManager** screen on each decoder's first boot (Secure Boot key enrollment — see step 10). Defaults to `testlab123` if unset | `MOK_PASSWORD=myStrongPassword2` |
    | `DOMAIN=` | A name for your Wavelet network. **Do not** end it in `.local`. | `DOMAIN=wavelet.mycompany` |
    | `SVR_IP=` | The static IP address for the Wavelet server | `SVR_IP=192.168.1.32` |
    | `SVR_GW=` | Your network gateway IP (usually your router) | `SVR_GW=192.168.1.1` |
@@ -187,6 +188,9 @@ Decoder machines do not need a USB stick. Once the server is up:
 1. Connect each decoder machine to the Wavelet network (this requires a physical ethernet connection to the switch).
 2. Boot it, allowing it to boot from the network (**PXE / UEFI HTTP boot**). This may need a one-time boot option change in the decoder's BIOS — check the system's vendor manual for "network boot" or "PXE boot".
 3. Provisioning is fully automatic; the decoder system will reboot a few times and finalize by serving a stream from the Wavelet system. The process takes about seven minutes per device, and devices may be imaged concurrently.
+
+> **MokManager prompt:** On the first reboot, Secure Boot firmware will likely show a blue **MokManager** screen ("Perform MOK management") asking to confirm enrollment of the Wavelet module-signing key. 
+> Select **Enroll MOK → Continue → Yes**, then enter the **`MOK_PASSWORD`** from your installer config file (default `testlab123`). This is a one-time confirmation per machine — enrollment is permanent in firmware afterward. If you miss it, the prompt simply reappears on every boot until confirmed, so it cannot be silently skipped.
 
 ---
 

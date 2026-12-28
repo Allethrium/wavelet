@@ -60,6 +60,12 @@ storage:
       overwrite: true
       contents:
         source: https://svr.wavelet.allethrium:8443/ignition/ca.crt
+    # MOK for deployment-signed kernel modules.  Fetched from the server
+    - path: /var/lib/blackmagic/MOK.der
+      mode: 0644
+      overwrite: true
+      contents:
+        source: https://svr.wavelet.allethrium:8443/ignition/MOK.der
     # UltraGrid AppImage
     - path: /usr/local/bin/UltraGrid.AppImage
       mode: 0755
@@ -119,6 +125,23 @@ passwd:
 # Configure SYSTEM systemd units
 systemd:
   units:
+    # MOK enrollment
+    - name: mok-enroll.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Enroll Wavelet MOK for Secure Boot module signing
+        ConditionPathExists=/var/lib/blackmagic/MOK.der
+        ConditionPathExists=/usr/local/bin/mok_enroll.sh
+        After=wavelet_installer.service
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=/usr/local/bin/mok_enroll.sh
+
+        [Install]
+        WantedBy=multi-user.target
     # Decompress Wavelet files and install necessary pkgs.
     # Note, this creates all the /var/.complete files in script.
     - name: wavelet_installer.service

@@ -263,6 +263,20 @@ install_overlay_image(){
 			echo "	ERROR: failed to build ${server_image}!"
 			return 1
 		fi
+		if [[ -n "$DECKLINK_SUFFIX" ]]; then
+			local dl_image="coreos_overlay_client${OVERLAY_SUFFIX}${DECKLINK_SUFFIX}"
+			if ! ls /var/home/wavelet/containerfiles/rpms/kmod-decklink-*.rpm >/dev/null 2>&1; then
+				echo "	ERROR: ENABLE_BLACKMAGIC=1 but no kmod-decklink RPM in"
+				echo "	/var/home/wavelet/containerfiles/rpms/ - cannot build ${dl_image}."
+				echo "	Obtain the Blackmagic Desktop Video sources and run the"
+				echo "	Containerfile.build-desktopvideo build, then re-run the install."
+				return 1
+			fi
+			if ! build_container_image "$dl_image" "Containerfile.decklink"; then
+				echo "	ERROR: failed to build ${dl_image}!"
+				return 1
+			fi
+		fi
 		echo "	Overlay images built locally."
 		OVERLAY_SRC_REF="localhost/${image}:latest"
 	else
@@ -346,6 +360,32 @@ provision_server(){
 		return 1
 	fi
 	echo "	Pushed $hostNameSys/coreos_overlay_client${OVERLAY_SUFFIX} to local registry."
+	if [[ -n "$DECKLINK_SUFFIX" ]]; then
+		local dl_image="coreos_overlay_client${OVERLAY_SUFFIX}${DECKLINK_SUFFIX}"
+		local dl_src="" dl_ref
+		for dl_ref in "localhost/${dl_image}:latest" \
+				"${oci_registry}/${dl_image}:latest" \
+				"${DEPLOYMENT_REGISTRY:-${REGISTRY}}:5000/${dl_image}:latest"; do
+			if podman image exists "$dl_ref"; then
+				dl_src="$dl_ref"
+				break
+			fi
+		done
+		if [[ -z "$dl_src" ]]; then
+			echo "	ERROR: ENABLE_BLACKMAGIC=1 but ${dl_image} is not available"
+			echo "	in local storage or any registry - cannot provision DeckLink clients!"
+			return 1
+		fi
+		if ! podman tag "$dl_src" "$hostNameSys/${dl_image}"; then
+			echo "	ERROR: podman tag of ${dl_image} failed!"
+			return 1
+		fi
+		if ! podman push "$hostNameSys/${dl_image}" "$hostNameSys:5000/${dl_image}"; then
+			echo "	ERROR: podman push of ${dl_image} failed!"
+			return 1
+		fi
+		echo "	Pushed $hostNameSys/${dl_image} to local registry."
+	fi
 	# Remove nameserver karg if it exists
 	# bootc-era: rpm-ostree kargs is unavailable on bootc systems
 	if [[ "${USE_BOOTC:-0}" != "1" ]] && rpm-ostree kargs | grep -q 'nameserver'; then
@@ -608,6 +648,9 @@ pull_registry_images() {
 	    sourceList+=("freeipa-server")
 	    sourceList+=("coreos_overlay_client${OVERLAY_SUFFIX}")
 	    sourceList+=("coreos_overlay_server${OVERLAY_SUFFIX}")
+	    if [[ -n "$DECKLINK_SUFFIX" ]]; then
+		    sourceList+=("coreos_overlay_client${OVERLAY_SUFFIX}${DECKLINK_SUFFIX}")
+	    fi
 	    sourceList+=("tftpd")
 	    sourceList+=("tftpboot")
 	    sourceList+=("isc-kea")
@@ -683,6 +726,9 @@ pull_registry_images() {
 		sourceList+=("${oci_registry}/tftpd")
 		sourceList+=("${oci_registry}/freeipa-server")
 		sourceList+=("${oci_registry}/radiusd")
+		if [[ -n "$DECKLINK_SUFFIX" ]]; then
+			sourceList+=("${oci_registry}/coreos_overlay_client${OVERLAY_SUFFIX}${DECKLINK_SUFFIX}")
+		fi
 	fi
 
 	# Run up to max_parallel pulls/pushes at a time and propagate failures:
@@ -730,6 +776,13 @@ build_container_image(){
 	local -a build_args=()
 	if [[ "$containerFile" == *"bootc.coreos.overlay.server" ]]; then
 		build_args+=(--build-arg "REGISTRY=containers-storage:localhost")
+	fi
+	if [[ "$containerFile" == *"decklink"* ]]; then
+		local dl_layer_mode="rpm-ostree"
+		[[ "${USE_BOOTC:-0}" == "1" ]] && dl_layer_mode="bootc"
+		build_args+=(--build-arg "REGISTRY=containers-storage:localhost" \
+			--build-arg "BASE_TAG=coreos_overlay_client${OVERLAY_SUFFIX}" \
+			--build-arg "LAYER_MODE=$dl_layer_mode")
 	fi
 	# Builds pull multi-GB base layers
 	# Retry logic for potential DNS / dial issues.
@@ -944,13 +997,25 @@ rpm_overlay_install_client(){
 	mkdir -p "/etc/containers/certs.d/$SVR_HOSTNAME:5000"
 	cp "/var/home/wavelet/config/ca.crt" "/etc/containers/certs.d/$SVR_HOSTNAME:5000/ca.crt"
 	chmod 0644 "/etc/containers/certs.d/$SVR_HOSTNAME:5000/ca.crt"
-	echo "	Pulling from $REGISTRY/coreos_overlay_client${OVERLAY_SUFFIX}"
+	# ENABLE_BLACKMAGIC=1 selects the DeckLink layer over the base client overlay.
+	local client_image="coreos_overlay_client${OVERLAY_SUFFIX}${DECKLINK_SUFFIX}"
+	echo "	Pulling from $REGISTRY/$client_image"
+	local switch_ok=0
 	if [[ "${USE_BOOTC:-0}" == "1" ]]; then
 		setenforce 0
-		bootc switch --transport registry "$SVR_HOSTNAME/coreos_overlay_client${OVERLAY_SUFFIX}:latest"
+		bootc switch --transport registry "$SVR_HOSTNAME/$client_image:latest" && switch_ok=1
 		setenforce 1
 	else
-		rpm-ostree rebase "ostree-unverified-image:registry:$SVR_HOSTNAME/coreos_overlay_client${OVERLAY_SUFFIX}"
+		rpm-ostree rebase "ostree-unverified-image:registry:$SVR_HOSTNAME/$client_image" && switch_ok=1
+	fi
+	if (( ! switch_ok )); then
+		echo "	ERROR: overlay switch to $client_image failed!"
+		if [[ -n "$DECKLINK_SUFFIX" ]]; then
+			echo "	ENABLE_BLACKMAGIC=1 is set but the server registry does not appear to"
+			echo "	serve $client_image.  Verify build_registry.sh ran with"
+			echo "	ENABLE_BLACKMAGIC=1 and pushed the DeckLink layer."
+		fi
+		exit 1
 	fi
 	echo "RPM package updates completed, finishing installer task.."
 	echo "Generating client install service systemd entry.."
@@ -1293,6 +1358,11 @@ if [[ "${USE_BOOTC:-0}" == "1" ]]; then
 	OVERLAY_SUFFIX="_bootc"
 else
 	OVERLAY_SUFFIX=""
+fi
+DECKLINK_SUFFIX=""
+if [[ "${ENABLE_BLACKMAGIC:-0}" == "1" ]]; then
+	DECKLINK_SUFFIX="_decklink"
+	echo "	ENABLE_BLACKMAGIC=1 - DeckLink overlay layer enabled."
 fi
 
 # FULL ISO MODE: all provisioning data lives on the install USB's

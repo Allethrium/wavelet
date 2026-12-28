@@ -164,6 +164,12 @@ build_container_image(){
     echo -e "\n	Building container: $imageTarget"
     local registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
     build_args+=("--build-arg" "REGISTRY=$registry_addr:5000")
+    # Consumed only by Containerfile.decklink
+    local layer_mode="rpm-ostree"
+    (( USE_BOOTC )) && layer_mode="bootc"
+    build_args+=("--build-arg" "OVERLAY_SUFFIX=${OVERLAY_SUFFIX:-}")
+    build_args+=("--build-arg" "BASE_TAG=coreos_overlay_client${OVERLAY_SUFFIX:-}")
+    build_args+=("--build-arg" "LAYER_MODE=$layer_mode")
     if podman build -t "localhost/$imageTarget" \
     	--network=host \
         "${podman_env_args[@]}" \
@@ -702,6 +708,89 @@ build_ffmpeg_rpm(){
     echo -e "${GREEN}FFmpeg RPMs available at http://$(hostname -f):8080/rpms/${NC}"
 }
 
+generate_mok_cert(){
+    # Global MOK for all servers/clients deployed from this bench
+    local mok_dir="$HOME/.config/var/ssl/mok"
+    mkdir -p "$mok_dir" "$HOME/.config/var/www"
+    if [[ -f "$mok_dir/MOK.der" ]]; then
+        echo -e "${GREEN}Reusing existing MOK: $mok_dir/MOK.der${NC}"
+    else
+        echo -e "${GREEN}Generating MOK certificate...${NC}"
+        # codeSigning plus the module-signing OID, per lkml.org/lkml/2015/8/26/741
+        cat > "$mok_dir/openssl.cnf" <<'EOF'
+[ req ]
+distinguished_name      = req_distinguished_name
+x509_extensions         = v3_ca
+string_mask             = utf8only
+
+[ req_distinguished_name ]
+
+[ v3_ca ]
+subjectKeyIdentifier    = hash
+authorityKeyIdentifier  = keyid:always,issuer
+basicConstraints        = critical,CA:FALSE
+extendedKeyUsage        = codeSigning,1.3.6.1.4.1.2312.16.1.2
+EOF
+        openssl req -config "$mok_dir/openssl.cnf" \
+            -subj "/CN=Wavelet DeckLink Module Signing Key" \
+            -new -x509 -newkey rsa:2048 -nodes -days 36500 -outform DER \
+            -keyout "$mok_dir/MOK.priv" -out "$mok_dir/MOK.der" || return 1
+        rm -f "$mok_dir/openssl.cnf"
+        chmod 0600 "$mok_dir/MOK.priv"
+    fi
+    cp "$mok_dir/MOK.der" "$HOME/.config/var/www/MOK.der"
+    sha256sum "$HOME/.config/var/www/MOK.der" | awk '{print $1}' > "$HOME/.config/var/www/MOK.der.sha256"
+    chmod 0644 "$HOME/.config/var/www/MOK.der" "$HOME/.config/var/www/MOK.der.sha256"
+    systemctl --user restart httpd.service 2>/dev/null || true
+    echo -e "	MOK certificate served at https://$(hostname -f):8443/MOK.der"
+}
+
+build_desktopvideo_rpm(){
+    # Built FROM the client overlay.
+    # Emits kmod-decklink + desktopvideo-userspace into the shared rpms cache for Containerfile.decklink to consume.
+    local cf_dir="$waveletdir/webfiles/root/home/wavelet/containerfiles"
+    local output_dir="$HOME/.config/var/www/rpms"
+    local image_name="desktopvideo-builder"
+    local containerfile="Containerfile.build-desktopvideo"
+    echo -e "\n${GREEN}Building Blackmagic Desktop Video RPMs...${NC}"
+    mkdir -p "$output_dir"
+    if ! podman build \
+        -t "localhost/$image_name" \
+        --network=host \
+        --build-arg "REGISTRY=${REGISTRY_ADDR:-$(hostname -f)}:5000" \
+        --build-arg "BASE_TAG=coreos_overlay_client${OVERLAY_SUFFIX:-}" \
+        --build-arg "LAYER_MODE=$([[ ${USE_BOOTC:-0} -eq 1 ]] && echo bootc || echo rpm-ostree)" \
+        --secret "id=mok_priv,src=$HOME/.config/var/ssl/mok/MOK.priv" \
+        --secret "id=mok_der,src=$HOME/.config/var/ssl/mok/MOK.der" \
+        -f "$cf_dir/$containerfile" \
+        "$cf_dir" \
+        >> "$waveletdir/logs/build_registry_desktopvideo.log" 2>&1; then
+        echo -e "${RED}Failed to build Desktop Video builder - check build_registry_desktopvideo.log${NC}"
+        return 1
+    fi
+    local container_name="desktopvideo-builder-run"
+    if ! podman create --name "$container_name" --security-opt label=disable \
+        "localhost/$image_name" \
+        >> "$waveletdir/logs/build_registry_desktopvideo.log" 2>&1; then
+        echo -e "${RED}Failed to create Desktop Video builder container${NC}"
+        podman rmi -f "localhost/$image_name" >/dev/null 2>&1 || true
+        return 1
+    fi
+    if ! podman cp "$container_name:/output/rpms/." "$output_dir" \
+        >> "$waveletdir/logs/build_registry_desktopvideo.log" 2>&1; then
+        echo -e "${RED}Failed to copy Desktop Video RPMs out of builder${NC}"
+        podman rm -f "$container_name" >/dev/null 2>&1 || true
+        podman rmi -f "localhost/$image_name" >/dev/null 2>&1 || true
+        return 1
+    fi
+    podman rm -f "$container_name" >/dev/null 2>&1 || true
+    podman rmi -f "localhost/$image_name" >/dev/null 2>&1 || true
+    cp "$output_dir"/kmod-decklink-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
+    cp "$output_dir"/desktopvideo-userspace-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
+    ls -la "$cf_dir"/{kmod-decklink,desktopvideo-userspace}-*.rpm 2>/dev/null \
+        || echo -e "${RED}No DeckLink RPMs produced${NC}"
+}
+
 configure_registry(){
 	# Sets up the registry
 	mkdir -p "$HOME/.config/containers/registries.conf.d/"
@@ -970,7 +1059,6 @@ mkdir -p "$ffmpeg_rpms_dir"
 cp "$output_dir"/ffmpeg-${ffmpeg_version}-*.fc${FCOS_VERSION}.x86_64.rpm "$ffmpeg_rpms_dir/" 2>/dev/null || true
 cp "$output_dir"/ffmpeg-libs-${ffmpeg_version}-*.fc${FCOS_VERSION}.x86_64.rpm "$ffmpeg_rpms_dir/" 2>/dev/null || true
 
-
 # Build the OCI container layers for the client, then utilize that as a base for the server layer.
 # Check if containers already exist in registry before building.
 # On bootc FCOS (>=45) use the dnf-based bootc Containerfiles with baked initramfs,
@@ -984,6 +1072,47 @@ else
 fi
 
 # Build additional container images.  Many of these had to be from-scratch due to limitations in the official containers.
+
+# Optional Blackmagic DeckLink layer.
+# This assumes that the installation engineer has placed the Blackmagic source files in $vendor_dir
+ENABLE_BLACKMAGIC="${ENABLE_BLACKMAGIC:-}"
+if [[ -z "$ENABLE_BLACKMAGIC" ]]; then
+    # The global system conf (/etc/wavelet.conf, injected on provisioned hosts)
+    # takes precedence over the repo-local wavelet*.conf samples.
+    for _c in /etc/wavelet.conf "$waveletdir"/wavelet*.conf; do
+        [[ -f "$_c" ]] || continue
+        _v="$(grep -E '^[[:space:]]*ENABLE_BLACKMAGIC[[:space:]]*=' "$_c" | tail -1 | cut -d= -f2 | tr -d ' \"')"
+        [[ -n "$_v" ]] && { ENABLE_BLACKMAGIC="$_v"; break; }
+    done
+fi
+unset _c _v
+generate_mok_cert || {
+    echo -e "${RED}MOK generation failed - install media will not carry a MOK.${NC}"
+}
+if [[ "${ENABLE_BLACKMAGIC:-0}" == "1" ]]; then
+    echo -e "\n${GREEN}ENABLE_BLACKMAGIC=1 - building optional DeckLink layer.${NC}"
+    if [[ ! -f "$HOME/.config/var/ssl/mok/MOK.der" ]]; then
+        echo -e "${RED}	No bench MOK available - the DeckLink layer will be unsigned.${NC}"
+    fi
+    cf_dir="$waveletdir/webfiles/root/home/wavelet/containerfiles"
+    vendor_dir="$cf_dir/vendor"
+    mkdir -p "$vendor_dir"
+	# The vendor tarball (~2.1GB) is downloaded and placed in vendor/ by hand
+	if ! ls "$vendor_dir"/Blackmagic_Desktop_Video_Linux_*.tar.tar >/dev/null 2>&1; then
+		echo -e "${RED}	No Blackmagic tarball in $vendor_dir - skipping DeckLink layer.${NC}"
+		echo -e "${RED}	can be acquired at: https://www.blackmagicdesign.com/support/family/capture-and-playback ${NC}"
+		echo -e "${RED} Please download, place in $vendor_dir, then try registry setup. ${NC}"
+	else
+		if build_desktopvideo_rpm; then
+			rebuild_container_image "coreos_overlay_client${OVERLAY_SUFFIX}_decklink" "Containerfile.decklink"
+		else
+			echo -e "${RED}DeckLink RPM build failed - see build_registry_desktopvideo.log${NC}"
+		fi
+	fi
+else
+    echo -e "\n${GREEN}DeckLink layer not enabled (ENABLE_BLACKMAGIC != 1) - skipping.${NC}"
+fi
+
 rebuild_container_image "tftpd" "Containerfile.tftpd"
 rebuild_container_image "tftpboot" "Containerfile.tftpboot"
 rebuild_container_image "isc-kea" "Containerfile.isc-kea"
