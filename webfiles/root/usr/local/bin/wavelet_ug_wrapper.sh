@@ -369,6 +369,45 @@ decoder_checkSubscription(){
 	fi
 }
 
+loop_playback_ended(){
+	# UltraGrid reports "[File cap.] Playback ended." at EOF of a file input
+	# If looping was not selected for this input, the orchestrator is notified to reset the group input option.
+	local sourceData sourceHash entry deviceLabel devicePathFull devicePath loopModeVar
+	sourceData="${channelData:-}"
+	if [[ -z "$sourceData" ]]; then
+		KEYNAME="/HOSTS/$hostNameSys/control/channelData"; read_etcd_global
+		sourceData="$printvalue"
+	fi
+	sourceHash="${sourceData##*-}"
+	if [[ -z "$sourceHash" || "$sourceHash" == "$sourceData" ]]; then
+		# channelData is missing or has no source component; fall back to the group source.
+		if [[ -n "${GROUP_HASH:-}" ]]; then
+			KEYNAME="/UI/GROUPS/$GROUP_HASH/control/sourceHash"; read_etcd_global
+			sourceHash="$printvalue"
+		fi
+	fi
+	if [[ -z "$sourceHash" ]]; then
+		return 0
+	fi
+	# Only act if the active source is a local USB-LOOP input.
+	KEYNAME="/HOSTS/$hostNameSys/inputs/$sourceHash"; read_etcd_global
+	entry="$printvalue"
+	if [[ "$entry" != *"USB-LOOP"* ]]; then
+		return 0
+	fi
+	# The conf file is the source of truth for the loop flag.
+	IFS=';' read -r _ deviceLabel devicePathFull _ _ <<<"$entry"
+	devicePath="${devicePathFull%/$deviceLabel}"
+	source "$HOME/config/$hostNameSys.conf"
+	loopModeVar="LOOPMODE_${devicePath//[^[:alnum:]]/_}"
+	if [[ "${!loopModeVar:-1}" == "1" ]]; then
+		note_good
+		return 0
+	fi
+	echo "	USB-LOOP file reached end of playback (loop mode off), requesting group revert to Loop." | systemd-cat -t "UltraGrid"
+	KEYNAME="/HOSTS/$hostNameSys/control/loopPlaybackEnd"; KEYVALUE="$sourceHash"; write_etcd_global &
+}
+
 decoder_unSub(){
 	# Send an unsubscribe request to a reflector
 	local channelData; local channelIndex; local channelSourceHash
@@ -508,6 +547,8 @@ while IFS= read -r line <&3; do
 			note_good ;;
 		*\[File*cap\.\]*Rewinding*the*file\.*)
 			note_good ;;
+		*\[File*cap\.\]*Playback*ended\.*)
+			loop_playback_ended ;;
 		*video*dec\.*New*incoming*video*format*)
 			note_good ;;
 		*Resinding*the*file*)

@@ -75,6 +75,7 @@ detect_operation(){
 		"liveStreamStatus")	handler_function="event_host_liveStream";;
 		"deprovision")		handler_function="event_deprovision";;
 		"directMode")		handler_function="event_set_directMode";;
+		"loopMode")			handler_function="event_set_loopMode";;
 		"enableScreencast")	handler_function="toggle_screencast";;
 		"GROUP")			handler_function="event_change_group";;
 		"promote")			handler_function="event_promote";;
@@ -2780,13 +2781,14 @@ loop_media_process(){
 	deviceHash="$(sha256sum <<<"$hostNameSys, $deviceLabel, $fsUuid" | tr -d '[:space:]-')"
 	# Packed format: HOSTNAME;DEVICE LABEL;SOURCE PATH/DEVICE LABEL;DEVICE_TYPE_CLASS;DEVICE_TYPE
 	interfaceEntry="$hostNameSys;$deviceLabel;$ramFile/$deviceLabel;HOST;USB-LOOP"
-	ugFileCmd="$(printf '%s' "-t file:${ramFile}:loop" | base64 -w 0)"
+	ugFileCmd="$(printf '%s' "-t file:${ramFile}" | base64 -w 0)"
 	local BASEKEYNAME="/HOSTS/$hostNameSys"
 	local KEYDATA="
 put $BASEKEYNAME/inputs/$deviceHash \"$interfaceEntry\"
 put $BASEKEYNAME/inputs/devpath_lookup/$deviceHash \"$mountPoint\"
 put $BASEKEYNAME/inputs/hash_lookup$mountPoint \"$deviceHash\"
 put $BASEKEYNAME/inputs/cmd$ramFile \"$ugFileCmd\"
+put $BASEKEYNAME/inputs/$deviceHash/control/loopMode \"1\"
 put $BASEKEYNAME/control/inputUpdate \"1\"
 put $BASEKEYNAME/INPUT_DEVICE_PRESENT \"1\"
 put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
@@ -2799,6 +2801,8 @@ put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
 		return 1
 	fi
 	sed -i 's/export INPUT_DEVICE_PRESENT="0"/export INPUT_DEVICE_PRESENT="1"/' "$configFile" 2>/dev/null
+	KEYVALUE="1"
+	updatelocalConfig "LOOPMODE_${ramFile//[^[:alnum:]]/_}"
 	loop_health_report "NOTE: VIDEO FILE VALID, GENERATING INPUT"
 	echo "	Loop input registered: $deviceHash from $ramFile"
 }
@@ -2853,6 +2857,53 @@ put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
 			rm -rf "$staleDir"
 		fi
 	done
+}
+
+event_set_loopMode(){
+	# Triggered by /UI/HOSTS/$hostHash/inputs/$inputHash/control/loopMode
+	# Controls the client looping the selected encoder resource
+	# If loop is off, the encoder requests a group reset to the group static image/loop option.
+	echo "	Loop mode event: $etcdKey = $etcdValue"
+	if [[ "$etcdValue" != "0" && "$etcdValue" != "1" ]]; then
+		echo "	Invalid loopMode value '$etcdValue', noop."
+		exit 0
+	fi
+	local inputHash="${etcdKey#/UI/HOSTS/}"
+	inputHash="${inputHash#*/inputs/}"
+	inputHash="${inputHash%%/*}"
+	if [[ -z "$inputHash" || "$inputHash" == "$etcdKey" ]]; then
+		echo "	ERR: could not parse input hash from $etcdKey"
+		exit 0
+	fi
+	local entry
+	KEYNAME="/HOSTS/$hostNameSys/inputs/$inputHash"; read_etcd_global
+	entry="$printvalue"
+	if [[ -z "$entry" || "$entry" != *"USB-LOOP"* ]]; then
+		echo "	ERR: no USB-LOOP input $inputHash on this host, noop."
+		exit 0
+	fi
+	# Packed format: HOSTNAME;LABEL;PATH/LABEL;CLASS;TYPE -- strip the trailing /LABEL
+	# to recover the RAM file path used in the cmd key and UltraGrid command line.
+	local deviceLabel devicePathFull devicePath
+	IFS=';' read -r _ deviceLabel devicePathFull _ _ <<<"$entry"
+	devicePath="${devicePathFull%/$deviceLabel}"
+	if [[ -z "$devicePath" || "$devicePath" == "$devicePathFull" ]]; then
+		echo "	ERR: could not parse media path from entry: $entry"
+		exit 0
+	fi
+	KEYVALUE="$etcdValue"
+	updatelocalConfig "LOOPMODE_${devicePath//[^[:alnum:]]/_}"
+	local KEYDATA="
+put /HOSTS/$hostNameSys/inputs/$inputHash/control/loopMode \"$etcdValue\"
+put /HOSTS/$hostNameSys/INPUT_DEVICE_NEW \"1\"
+
+"
+	local txnOut; txnOut="$(write_etcd_txn "$KEYDATA" 2>&1)"; local txnRc=$?
+	if (( txnRc != 0 )) || [[ "$txnOut" == *"Error:"* ]]; then
+		echo "	ERR: loopMode update txn failed (rc=$txnRc): $txnOut"
+		return 1
+	fi
+	echo "	Loop mode $etcdValue written to conf for $devicePath; encoder will regenerate on INPUT_DEVICE_NEW."
 }
 
 

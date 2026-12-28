@@ -84,6 +84,16 @@ generate_local_args(){
 		# Declare the master local inputs array
 		declare -A localInputDevices=(); declare -A localInputs=()
 		for element in "${localInputsArray[@]}"; do
+			# USB-LOOP files take their loop flag from the conf file
+			if [[ "$element" == file:* ]]; then
+				local loopPath="${element#file:}"
+				loopPath="${loopPath%:loop}"
+				local loopModeVar="LOOPMODE_${loopPath//[^[:alnum:]]/_}"
+				element="file:${loopPath}"
+				if [[ "${!loopModeVar:-1}" == "1" ]]; then
+					element="${element}:loop"
+				fi
+			fi
 			# Append "-t " to make it a valid UltraGrid command
 			if [[ "$element" != *"-t"* ]];then
 				# Note the spaces before & after $element!
@@ -242,18 +252,27 @@ generate_systemd_unit(){
 	systemctl --user enable UltraGrid.Encoder.service --now
 	echo "	Encoder systemd unit instructed to start.."
 	# sequence for streaming:
-	# first: vidcap_v4l2_init
-	# second: [transmit] FEC symbol size: 41, symbols per packet: 218, payload size: 8938
-	# final: [V4L2 capture] 140 frames in 5.00074 seconds = 27.9959 FPS
-	# once this sequence has gone through we can be reasonably confident we are streaming video from a v4l2 device
-	# note we will need to make additions/mods if we aren't using v4l2 in future, say decklink etc.
-	# Watch the journal for the streaming signature sequence
+	# V4L2 / USB Devices:
+	# 	first: vidcap_v4l2_init
+	# 	second: [transmit] FEC symbol size: 41, symbols per packet: 218, payload size: 8938
+	# 	final: [V4L2 capture] 140 frames in 5.00074 seconds = 27.9959 FPS
+	# File Loop / Playback:
+	#	File cap {Audio,Video} format
+	# Decklink:
+	#	[DeckLink capture] Format change detected (...)
+	#	[DeckLink capture] Enable video input: (...)
+	#
+	# Once these sequences have gone through we can be confident we are streaming video from a v4l2 device
 	local new_matches=0 encoderReady=0 primedSet=0 line
 	while IFS= read -r line; do
 		case "$line" in
 			*vidcap_v4l2_init) (( ++new_matches )) ;;
 			*transmit*FEC*symbol*size*symbols*per*packet*payload*size*) (( ++new_matches )) ;;
 			*V4L2*capture]*frames*in*seconds*=*FPS) (( ++new_matches )) ;;
+			*\[File*cap\.\]*Audio*format*) (( ++new_matches )) ;;
+			*\[File*cap\.\]*Video*format*) (( ++new_matches )) ;;
+			*\[DeckLink*capture\]*Format*change*detected*) (( ++new_matches )) ;;
+			*\[DeckLink*capture\]*Enable*video*input*) (( ++new_matches )) ;;
 		esac
 		if (( new_matches >= 1 )) && (( primedSet == 0 )); then
 			primedSet=1

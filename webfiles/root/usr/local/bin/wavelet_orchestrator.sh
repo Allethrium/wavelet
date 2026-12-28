@@ -56,6 +56,7 @@ event_server(){
 		"wavelet_build_completed")	handler_function="new_host";;
 		"reflectorRequest")	handler_function="event_subscription_request";;
 		"unsubRequest")	handler_function="event_unsubscription_request";;
+		"loopPlaybackEnd")	handler_function="event_loop_playback_end";;
 		"NETWORK_SENSE")	handler_function="event_network_sense";;
 		"IP")	handler_function="event_update_ip";;
 		"encoder_primed")	handler_function="event_encoder_primed";;
@@ -214,6 +215,18 @@ compare_entries(){
    	# NOTE: this key is an absolute /HOSTS/ path, so we must use the global delete.
    	# delete_etcd_key would re-prepend /HOSTS/$hostNameSys/ and produce a malformed double-path key.
    	KEYNAME="/HOSTS/$keyHostName/control/inputUpdate"; delete_etcd_key_global &
+}
+
+event_loop_playback_end(){
+	# The encoder's ug_wrapper reports a non-looping USB-LOOP file reached EOF.
+	if [[ -z "${groupHash:-}" ]]; then
+		echo "	No group hash for $keyHostName, cannot process loopPlaybackEnd.  noop."
+		KEYNAME="/HOSTS/$keyHostName/control/loopPlaybackEnd"; delete_etcd_key_global
+		return 0
+	fi
+	echo "	Playback of input ${triggerValue:-unknown} ended on $keyHostName, resetting group $groupHash to Loop default."
+	KEYNAME="/UI/GROUPS/$groupHash/control/sourceHash"; KEYVALUE="1"; write_etcd_global &
+	KEYNAME="/HOSTS/$keyHostName/control/loopPlaybackEnd"; KEYVALUE="0"; write_etcd_global
 }
 
 event_subscription_request(){
