@@ -2668,7 +2668,7 @@ loop_pick_latest_video(){
 	done < <(find -P "$mountPoint" -maxdepth 1 -xdev -type f \
 		\( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' -o -iname '*.mxf' \
 		   -o -iname '*.mts' -o -iname '*.m2ts' -o -iname '*.ts' -o -iname '*.avi' \
-		   -o -iname '*.wmv' -o -iname '*.mpg' -o -iname '*.mpeg' \) \
+		   -o -iname '*.wmv' -o -iname '*.mpg' -o -iname '*.mpeg' -o -iname '*.webm' \) \
 		-print0 2>/dev/null)
 	echo "$best"
 }
@@ -2713,7 +2713,7 @@ loop_media_process(){
 	shmAvailable=$(df -k --output=avail "$LOOP_MEDIA_RAM_BASE" 2>/dev/null | tail -1 | tr -d ' ')
 	shmAvailable="${shmAvailable:-0}"
 	(( shmAvailable > memAvailable )) && shmAvailable="$memAvailable"
-	required=$(( fileSize + 65536 ))   # 64 MiB safety margin (tmpfs pages + work headroom)
+	required=$(( fileSize / 1024 + 65536 ))   # 64 MiB safety margin (tmpfs pages + work headroom)
 	if (( shmAvailable < required )); then
 		echo "	ERR: file (${fileSize} bytes) exceeds available RAM/tmpfs (${shmAvailable} kB), refusing to persist to disk."
 		loop_health_report "ERR: USB MEDIA EXCEEDS AVAILABLE RAM FOR LOOP"
@@ -2729,11 +2729,19 @@ loop_media_process(){
 		return 1
 	fi
 	local ramFile="$ramDir/media"
-	# Clamscan the RAM copy
-	if ! clamscan --no-summary "$ramFile" >/dev/null 2>&1; then
-		echo "	CRITICAL: Malicious payload detected in $mediaFile"
+	# Clamscan the RAM copy.
+	local scanRc=0
+	clamscan --no-summary "$ramFile" >/dev/null 2>&1 || scanRc=$?
+	if (( scanRc != 0 )); then
 		rm -rf "$ramDir"
-		generate_errorDisplay "FATAL: SECURITY: MALICIOUS CONTENT ON USB DEVICE, NOOP"
+		if (( scanRc == 1 )); then
+			echo "	CRITICAL: Malicious payload detected in $mediaFile"
+			generate_errorDisplay "FATAL: SECURITY: MALICIOUS CONTENT ON USB DEVICE, NOOP"
+			# TODO - teardown the whole thing and eject the USB drive
+		else
+			echo "	ERROR: virus scanner unavailable (clamscan exit $scanRc), refusing media, NOOP."
+			generate_errorDisplay "ERR: SECURITY: VIRUS SCANNER UNAVAILABLE, MEDIA REFUSED, NOOP"
+		fi
 		return 1
 	fi
 
@@ -2741,7 +2749,7 @@ loop_media_process(){
 	fsType="$(lsblk -no FSTYPE "$devnode" 2>/dev/null | tr -d ' ')"
 	serial="$(udevadm info --query=property --value -n "$devnode" ID_SERIAL_SHORT 2>/dev/null)"
 	fsUuid="$(blkid -o value -s UUID "$devnode" 2>/dev/null)"
-	if ! ffprobe -v error --show_format --show_streams "$ramFile" >/dev/null 2>&1; then
+	if ! ffprobe -v error -show_entries format:stream -of csv "$ramFile" >/dev/null 2>&1; then
 		echo "	ERR: ffprobe rejected $mediaFile"
 		rm -rf "$ramDir"
 		loop_health_report "ERR: FORMAT: VIDEO FILE FORMAT UNSUPPORTED"
@@ -2770,9 +2778,9 @@ loop_media_process(){
 	deviceLabel="LOOP-${fsType:-RAW}:${serial:-noserial}"
 	deviceLabel="${deviceLabel//[^[:alnum:]_-]/_}"
 	deviceHash="$(sha256sum <<<"$hostNameSys, $deviceLabel, $fsUuid" | tr -d '[:space:]-')"
-	# Packed format: HOSTNAME;DEVICE LABEL;SOURCE PATH:DEVICE_TYPE
-	interfaceEntry="$hostNameSys;$deviceLabel;$ramFile:HOST;USB-LOOP"
-	ugFileCmd="-t avformat:device=${ramFile}:loop=1"
+	# Packed format: HOSTNAME;DEVICE LABEL;SOURCE PATH/DEVICE LABEL;DEVICE_TYPE_CLASS;DEVICE_TYPE
+	interfaceEntry="$hostNameSys;$deviceLabel;$ramFile/$deviceLabel;HOST;USB-LOOP"
+	ugFileCmd="$(printf '%s' "-t file:${ramFile}:loop" | base64 -w 0)"
 	local BASEKEYNAME="/HOSTS/$hostNameSys"
 	local KEYDATA="
 put $BASEKEYNAME/inputs/$deviceHash \"$interfaceEntry\"
@@ -2782,8 +2790,14 @@ put $BASEKEYNAME/inputs/cmd$ramFile \"$ugFileCmd\"
 put $BASEKEYNAME/control/inputUpdate \"1\"
 put $BASEKEYNAME/INPUT_DEVICE_PRESENT \"1\"
 put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
+
 "
-	write_etcd_txn "$KEYDATA"
+	local txnOut; txnOut="$(write_etcd_txn "$KEYDATA" 2>&1)"; local txnRc=$?
+	if (( txnRc != 0 )) || [[ "$txnOut" == *"Error:"* ]]; then
+		echo "	ERR: etcd registration txn failed (rc=$txnRc): $txnOut"
+		loop_health_report "ERR: LOOP INPUT REGISTRATION FAILED"
+		return 1
+	fi
 	sed -i 's/export INPUT_DEVICE_PRESENT="0"/export INPUT_DEVICE_PRESENT="1"/' "$configFile" 2>/dev/null
 	loop_health_report "NOTE: VIDEO FILE VALID, GENERATING INPUT"
 	echo "	Loop input registered: $deviceHash from $ramFile"
@@ -2815,9 +2829,15 @@ del $BASEKEYNAME/inputs/hash_lookup$mountPoint --prefix
 del $BASEKEYNAME/inputs/cmd${LOOP_MEDIA_RAM_BASE}/wavelet_loopmedia_${escaped}/media --prefix
 put $BASEKEYNAME/control/inputUpdate \"1\"
 put $BASEKEYNAME/INPUT_DEVICE_NEW \"1\"
+
 "
-		write_etcd_txn "$KEYDATA"
-		echo "	Notified orchestrator; UI option will be pruned by compare_entries()."
+		local txnOut; txnOut="$(write_etcd_txn "$KEYDATA" 2>&1)"; local txnRc=$?
+		if (( txnRc != 0 )) || [[ "$txnOut" == *"Error:"* ]]; then
+			echo "	ERR: etcd deregistration txn failed (rc=$txnRc): $txnOut"
+			loop_health_report "ERR: LOOP INPUT DEREGISTRATION FAILED"
+		else
+			echo "	Notified orchestrator; UI option will be pruned by compare_entries()."
+		fi
 	else
 		echo "	No loop input hash found for $mountPoint, nothing to deregister."
 	fi
