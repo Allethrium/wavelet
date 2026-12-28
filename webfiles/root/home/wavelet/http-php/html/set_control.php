@@ -117,6 +117,7 @@ function validateValue($function, $value): void
 		"deprovision",
 		"directMode",
 		"livestreamStatus",
+		"loopMode",
 		"lowInformationMode",
 		"persistInput",
 		"promote",

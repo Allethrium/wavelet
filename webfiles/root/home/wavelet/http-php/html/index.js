@@ -524,6 +524,8 @@ class Input {
 		this.active = data.isActive;
 		this.direct = data.directMode;
 		this.casting = data.casting;
+		// loopMode: USB file-input playback mode
+		this.loopMode = data.loopMode;
 		// Per-input control keys to ensure proper refresh state on page load
 		this.controls = data.controls || {};
 		if (this.direct === undefined && this.controls.directMode !== undefined) {
@@ -531,6 +533,12 @@ class Input {
 		}
 		if (this.casting === undefined && this.controls.casting !== undefined) {
 			this.casting = this.controls.casting;
+		}
+		if (this.loopMode === undefined && this.controls.loopMode !== undefined) {
+			this.loopMode = this.controls.loopMode;
+		}
+		if (this.loopMode === undefined && this.subType === "USB-LOOP") {
+			this.loopMode = "1";
 		}
 		// Add update tracking
 		this.lastUpdate = null; // TODO - should be timestamp
@@ -2956,8 +2964,16 @@ function createInputElement(inputInstance) {
 		deviceNameDiv.title = 'Connected device hostname will appear here';
 		divEntry.appendChild(deviceNameDiv);
 	}
+	if (inputInstance.subType === "USB-LOOP") {
+		const loopToggle = createToggleBox(inputInstance, "loopMode", "LOOP FILE", {
+			initialValue: inputInstance.loopMode ?? "1"
+		});
+		loopToggle.title = "On: UltraGrid loops this video file continuously. Off: the file plays once, then the display reverts to this group's default Loop (static image) option.";
+		deviceControlsDiv.appendChild(document.createTextNode(` USB-LOOP`));
+		deviceControlsDiv.appendChild(loopToggle);
+	}
 	// USB
-	// 	no special controls
+	// 	no special controls (non-loop USB devices)
 	// PCI
 	// 	no special controls
 	// MIPI
@@ -3574,6 +3590,10 @@ function syncInputToggleState(inputInstance) {
 	if (castingCheckbox) {
 		castingCheckbox.checked = isOn(inputInstance.casting ?? inputInstance.controls?.casting);
 	}
+	const loopModeCheckbox = inputInstance.element.querySelector('input.toggle-checkbox[data-control="loopMode"]');
+	if (loopModeCheckbox) {
+		loopModeCheckbox.checked = isOn(inputInstance.loopMode ?? inputInstance.controls?.loopMode);
+	}
 }
 
 async function handleInputEvents(event) {
@@ -3678,6 +3698,7 @@ async function handleInputEvents(event) {
 				inputInstance.controls[controlName] = event.value;
 				if (controlName === "directMode") inputInstance.direct = event.value;
 				if (controlName === "casting") inputInstance.casting = event.value;
+				if (controlName === "loopMode") inputInstance.loopMode = event.value;
 				syncInputToggleState(inputInstance);
 				return;
 			}
