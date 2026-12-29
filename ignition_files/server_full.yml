@@ -118,6 +118,7 @@ systemd:
         ConditionFirstBoot=yes
         Wants=network-online.target
         After=network-online.target
+        
         [Service]
         Type=oneshot
         SELinuxContext=system_u:system_r:unconfined_service_t:s0
@@ -127,6 +128,24 @@ systemd:
         StandardOutput=journal
         StandardError=journal
         ExecStartPost=-systemctl reboot
+        
+        [Install]
+        WantedBy=multi-user.target
+    # MOK enrollment
+    - name: mok-enroll.service
+      enabled: true
+      contents: |
+        [Unit]
+        Description=Enroll Wavelet MOK for Secure Boot module signing
+        ConditionPathExists=/var/lib/blackmagic/MOK.der
+        ConditionPathExists=/usr/local/bin/mok_enroll.sh
+        After=wavelet_installer.service
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        ExecStart=/usr/local/bin/mok_enroll.sh
+
         [Install]
         WantedBy=multi-user.target
     # Reboot service

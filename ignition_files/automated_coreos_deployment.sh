@@ -129,23 +129,25 @@ install_operatingSystem() {
 set_efi_bootnext(){
     # Attempt handing the firmware off to the freshly installed disk.
     if ! command -v efibootmgr >/dev/null 2>&1; then
-        echo -e "efibootmgr not available - skipping BootNext."
-        return 0
+        echo -e "${RED}	efibootmgr not available - cannot set BootNext.${NC}" >&2
+        return 1
     fi
     # coreos-installer has only just written the partition table; the by-partlabel
     # symlink is created asynchronously by udev and may not exist yet.
     udevadm settle --timeout=30 >/dev/null 2>&1
     partprobe "$install_device" >/dev/null 2>&1 || true
-    local esp_uuid esp_part
-    esp_part="$(lsblk -no name,partlabel -lp "$install_device" 2>/dev/null | awk '$2=="EFI-SYSTEM"{print $1; exit}')"
+    local esp_line esp_part esp_num esp_uuid
+    esp_line="$(lsblk -no name,number,partlabel -lp "$install_device" 2>/dev/null | awk '$3=="EFI-SYSTEM"{print $1, $2; exit}')"
+    esp_part="$(awk '{print $1}' <<< "$esp_line")"
+    esp_num="$(awk '{print $2}' <<< "$esp_line")"
     [[ -n "$esp_part" ]] && esp_uuid="$(blkid -s PARTUUID -o value "$esp_part" 2>/dev/null || true)"
-    if [[ -z "$esp_uuid" ]]; then
-        echo -e "${RED}	ERROR: could not resolve the installed ESP PARTUUID on $install_device.
+    if [[ -z "$esp_part" || -z "$esp_uuid" ]]; then
+        echo -e "${RED}	ERROR: could not resolve the installed ESP on $install_device.
 	BootNext not set; remove the USB media before next boot attempt.${NC}" >&2
         lsblk -o name,label,partlabel,partuuid "$install_device" >&2 || true
         return 1
     fi
-    echo -e "	Installed ESP: $esp_part (PARTUUID $esp_uuid)"
+    echo -e "	Installed ESP: $esp_part (partition $esp_num, PARTUUID $esp_uuid)"
     # Both textual representations the firmware may have written into NVRAM.
     local uuid_upper="${esp_uuid^^}"
     local swapped=""
@@ -157,9 +159,49 @@ set_efi_bootnext(){
     else
         next_entry="$(printf '%s\n' "$efv" | grep -i -m1 -e "$uuid_upper" | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\).*/\1/p')"
     fi
+    # No NVRAM entry points at the installed ESP yet - create one.
+    if [[ -z "$next_entry" ]]; then
+        echo -e "	No existing NVRAM boot entry for the installed ESP - creating one.."
+        local loader="" esp_mount
+        esp_mount="$(mktemp -d)"
+        if mount -o rw "$esp_part" "$esp_mount" 2>/dev/null; then
+            # Prefer the signed Fedora shim chain, then the removable-media
+            # fallback loader (present on FCOS ESPs), then plain grub.
+            if   [[ -f "$esp_mount/EFI/fedora/shim.efi" ]];  then loader='\EFI\fedora\shim.efi'
+            elif [[ -f "$esp_mount/EFI/BOOT/BOOTX64.EFI" ]]; then loader='\EFI\BOOT\BOOTX64.EFI'
+            elif [[ -f "$esp_mount/EFI/fedora/grub.efi" ]];  then loader='\EFI\fedora\grub.efi'
+            fi
+            umount "$esp_mount" 2>/dev/null
+        else
+            echo -e "${RED}	WARNING: could not mount the installed ESP to pick a loader path.${NC}" >&2
+        fi
+        rmdir "$esp_mount" 2>/dev/null
+        if [[ -z "$loader" || -z "$esp_num" ]]; then
+            echo -e "${RED}	ERROR: no usable UEFI loader found on the installed ESP - cannot
+	create an NVRAM boot entry.  The firmware will not boot the new disk
+	unless it is selected manually.  Remove the install media.${NC}" >&2
+            return 1
+        fi
+        local created
+        if ! created="$(efibootmgr --create --disk "$install_device" --part "$esp_num" --label "Wavelet" --loader "$loader" 2>&1)"; then
+            echo -e "${RED}	ERROR: efibootmgr --create failed:${NC}" >&2
+            printf '		%s\n' "$created" >&2
+            return 1
+        fi
+        printf '	%s\n' "$created"
+        next_entry="$(printf '%s\n' "$created" | sed -n 's/.*Boot\([0-9A-Fa-f]\{4\}\) created.*/\1/p' | head -n1)"
+        if [[ -z "$next_entry" ]]; then
+            echo -e "${RED}	ERROR: NVRAM entry created but its number could not be parsed
+	from efibootmgr output.${NC}" >&2
+            return 1
+        fi
+        echo -e "	Created Boot$next_entry -> $loader"
+    fi
+    # Put the installed disk first in BootOrder, keeping the other entries after it.
     local bootorder new_order="$next_entry" entry
     bootorder="$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p')"
     for entry in ${bootorder//,/ }; do
+        [[ -z "$entry" ]] && continue
         [[ "${entry^^}" == "${next_entry^^}" ]] && continue
         new_order="$new_order,$entry"
     done
@@ -170,13 +212,15 @@ set_efi_bootnext(){
     else
         echo -e "${RED}	WARNING: failed to set EFI BootNext (firmware may boot the wrong device).${NC}" >&2
     fi
-    if [[ -n "$bootorder" ]] && efibootmgr --bootorder "$new_order" >/dev/null 2>&1; then
+    if efibootmgr --bootorder "$new_order" >/dev/null 2>&1; then
         echo -e "	EFI BootOrder now: $new_order"
         ok=1
     else
         echo -e "${RED}	WARNING: could not persist BootOrder; with the USB left in place the
 	next reboot may return to the installer.${NC}" >&2
     fi
+    # Show what actually landed in NVRAM so the console log proves the handoff.
+    efibootmgr 2>/dev/null | sed -n 's/^BootOrder/	BootOrder/p' >&2 || true
     [[ $ok -eq 1 ]] && return 0
     return 1
 }

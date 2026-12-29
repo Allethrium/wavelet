@@ -15,14 +15,26 @@ WAVELET_CONF="/etc/wavelet.conf"
 
 log(){ echo "[mok-enroll] $*"; }
 
-command -v mokutil >/dev/null 2>&1 || { log "mokutil missing - skipping"; exit 0; }
+command -v mokutil >/dev/null 2>&1 || {
+	# Failure expected on first boot
+	log "mokutil missing - expected on first boot (pre-overlay); will retry next boot"
+	exit 0
+}
 [[ -f "$MOK" ]] || { log "no MOK at $MOK - skipping"; exit 0; }
 if ! mokutil --sb-state 2>/dev/null | grep -q "SecureBoot enabled"; then
-	log "Secure Boot not enabled - skipping"
+	log "############################################################"
+	log "# Secure Boot is DISABLED in firmware - the MokManager     #"
+	log "# enrollment prompt will not appear.  Enable Secure Boot   #"
+	log "# in UEFI setup, or accept that modules must be unsigned.  #"
+	log "############################################################"
 	exit 0
 fi
-if mokutil --list-enrolled 2>/dev/null | grep -q "Wavelet"; then
+if mokutil --list-enrolled 2>/dev/null | grep -qi "wavelet"; then
 	log "already enrolled - done"
+	exit 0
+fi
+if mokutil --list-pending 2>/dev/null | grep -qi "wavelet"; then
+	log "enrollment already pending - confirm in MokManager at next boot"
 	exit 0
 fi
 if ! grep -q '^MOK_PASSWORD=' "$WAVELET_CONF" 2>/dev/null; then
