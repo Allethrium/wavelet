@@ -750,14 +750,57 @@ stage_clamav_definitions(){
     local clam_dir="$HOME/.config/var/www/clamav"
     local base_url="https://database.clamav.net"
     local files=(main.cvd daily.cvd bytecode.cvd)
-    local f
+    local f attempt delay ok
     mkdir -p "$clam_dir" || return 1
+    # Official path first
+    #   https://docs.clamav.net/appendix/CvdPrivateMirror.html
+    if command -v cvd &>/dev/null; then
+        echo -e "${GREEN}Staging ClamAV definitions into $clam_dir via cvdupdate ..${NC}"
+        cvd config set --dbdir "$clam_dir" >/dev/null 2>&1 || true
+        if cvd update; then
+            local missing=0
+            for f in "${files[@]}"; do
+                [[ -s "$clam_dir/$f" ]] || { echo -e "${RED}	cvdstage incomplete - $f missing.${NC}"; missing=1; }
+            done
+            if (( ! missing )); then
+                (cd "$clam_dir" && sha256sum "${files[@]}" > sha256sums)
+                date -u +%Y-%m-%dT%H:%M:%SZ > "$clam_dir/staged_utc"
+                chmod 0644 "$clam_dir"/*.cvd "$clam_dir/sha256sums" "$clam_dir/staged_utc"
+                echo -e "${GREEN}	ClamAV definitions staged: $(du -sh "$clam_dir" | cut -f1) total.${NC}"
+                echo -e "	Served at https://$(hostname -f):8443/clamav/"
+                return 0
+            fi
+        else
+            echo -e "${YELLOW}	cvdstage update failed - falling back to direct download.${NC}"
+        fi
+    fi
+
     echo -e "${GREEN}Staging ClamAV definitions into $clam_dir ..${NC}"
     for f in "${files[@]}"; do
         # NOTE: database.clamav.net 403s both HEAD requests and the default
         # curl User-Agent - use GET with a ClamAV-style UA.
-        if ! curl -fsSL --retry 3 --retry-delay 10 --connect-timeout 15 -A "ClamAV/1.4.0" -o "$clam_dir/$f.tmp" "$base_url/$f"; then
-            echo -e "${RED}	Failed to download $f from $base_url${NC}"
+        ok=0
+        for (( attempt=1; attempt <= MAX_RETRIES; attempt++ )); do
+            if curl -fsSL \
+                    --connect-timeout 15 \
+                    --speed-limit 1024 --speed-time 30 \
+                    --max-time 900 \
+                    -A "ClamAV/1.4.0" \
+                    -o "$clam_dir/$f.tmp" \
+                    "$base_url/$f"; then
+                ok=1
+                break
+            fi
+            rm -f "$clam_dir/$f.tmp"
+            if (( attempt < MAX_RETRIES )); then
+                # Exponential backoff (15s, 30s, ...) + jitter for 429s.
+                delay=$(( (15 * 2 ** (attempt - 1)) + RANDOM % 5 ))
+                echo -e "\t$f: attempt $attempt/${MAX_RETRIES} failed (likely 429 rate-limit) - retrying in ${delay}s.."
+                sleep "$delay"
+            fi
+        done
+        if (( ! ok )); then
+            echo -e "${RED}	Failed to download $f from $base_url after ${MAX_RETRIES} attempts.${NC}"
             rm -f "$clam_dir/$f.tmp"
             return 1
         fi

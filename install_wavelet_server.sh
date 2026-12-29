@@ -574,15 +574,32 @@ download_offline_artifacts(){
     fi
     # ClamAV definitions for offline virus scanning
     local clam_dir="$HOME/.config/var/www/clamav"
-    local clam_f
+    local clam_f attempt delay ok
     mkdir -p "$clam_dir"
     if ! ls "$clam_dir"/*.cvd >/dev/null 2>&1; then
         echo "	Downloading ClamAV definitions.."
         for clam_f in main.cvd daily.cvd bytecode.cvd; do
-            # NOTE: database.clamav.net 403s both HEAD requests and the default
-            # curl User-Agent - use GET with a ClamAV-style UA.
-            if ! curl -fsSL --retry 3 --retry-delay 10 --connect-timeout 15 -A "ClamAV/1.4.0" -o "$clam_dir/$clam_f.tmp" "https://database.clamav.net/$clam_f"; then
-                echo -e "${RED}	Error downloading $clam_f! Aborting.${NC}"
+            ok=0
+            for (( attempt=1; attempt <= 3; attempt++ )); do
+                if curl -fsSL \
+                        --connect-timeout 15 \
+                        --speed-limit 1024 --speed-time 30 \
+                        --max-time 900 \
+                        -A "ClamAV/1.4.0" \
+                        -o "$clam_dir/$clam_f.tmp" \
+                        "https://database.clamav.net/$clam_f"; then
+                    ok=1
+                    break
+                fi
+                rm -f "$clam_dir/$clam_f.tmp"
+                if (( attempt < 3 )); then
+                    delay=$(( (15 * 2 ** (attempt - 1)) + RANDOM % 5 ))
+                    echo "	$clam_f: attempt $attempt/3 failed (likely 429 rate-limit) - retrying in ${delay}s.."
+                    sleep "$delay"
+                fi
+            done
+            if (( ! ok )); then
+                echo -e "${RED}	Error downloading $clam_f after 3 attempts! Aborting.${NC}"
                 rm -f "$clam_dir/$clam_f.tmp"
                 return 1
             fi
