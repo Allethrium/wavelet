@@ -232,7 +232,6 @@ trap 'cleanup 0' INT TERM
 
 
 reader_args=(-f -q -o cat -t wavelet-installer)
-[[ -n "$UNIT" ]] && reader_args+=(-u "$UNIT")
 
 while true; do
 	stream_eof=0

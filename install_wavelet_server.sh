@@ -286,29 +286,6 @@ populate_conf(){
 		echo -e "${RED}	MOK.der not found at ${MOKder}; automated_coreos_deployment.sh requires it on CONF.${NC}"
 		return 1
 	fi
-	# Verify the CONF tree is complete
-	local required_conf=(
-		ignition_server.yml
-		ignition_decoder.yml
-		automated_client_installer.yml
-		bin/wavelet_install_packages.sh
-		bin/wavelet_installer_display.sh
-		bin/butane
-		bin/mkpasswd
-		MOK.der
-	)
-	[[ "$DEPLOYMENT_MODE" == "FULL" ]] && required_conf+=(server_full.yml)
-	local missing_conf=() req
-	for req in "${required_conf[@]}"; do
-		if ! mdir -i "$conf_img" "::/${req%/*}" 2>/dev/null | grep -qiF "${req##*/}"; then
-			missing_conf+=("$req")
-		fi
-	done
-	if [[ ${#missing_conf[@]} -gt 0 ]]; then
-		echo -e "${RED}	CONF partition is incomplete; missing:${NC}" >&2
-		printf '		%s\n' "${missing_conf[@]}" >&2
-		return 1
-	fi
 	return 0
 }
 

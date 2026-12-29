@@ -18,10 +18,27 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+wv_pick_vt() {
+	# First VT that exists, is not the active one, and has no session on it.
+	local n active
+	active="$(fgconsole 2>/dev/null)" || active=""
+	for n in 2 3 4 5 6 7; do
+		[[ -e "/dev/tty$n" ]] || continue
+		[[ "$n" == "$active" ]] && continue
+		if command -v fuser >/dev/null 2>&1; then
+			fuser -s "/dev/tty$n" 2>/dev/null && continue
+		elif [[ -n "$(ps -t "tty$n" -o pid= 2>/dev/null)" ]]; then
+			continue
+		fi
+		printf '%s' "$n"
+		return 0
+	done
+	return 1
+}
 wv_display_start() {
-	# Starts the progress display
+	# Starts the progress display on its own VT, then switches to it.
 	local unit="$1"; shift
-	local disp="" cand
+	local disp="" cand vt
 	for cand in "$@"; do
 		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
 	done
@@ -29,12 +46,16 @@ wv_display_start() {
 		echo "	Progress display not available; continuing without it."
 		return 0
 	fi
-	local tty_dev="/dev/tty1"
-	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
-	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	if ! vt="$(wv_pick_vt)"; then
+		echo "	No free VT for the progress display; continuing without it."
+		return 0
+	fi
+	setsid "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
-	echo "	Progress display started (unit: $unit)."
+	sleep 1
+	chvt "$vt" 2>/dev/null || echo "	Could not switch to tty$vt; display output is on /dev/tty$vt."
+	echo "	Progress display started on tty$vt (unit: $unit)."
 }
 wv_display_stop() {
 	# Stops the progress display
@@ -370,8 +391,21 @@ pull_coreos_files() {
 		HTTPD_SERVER="https://$DEPLOYMENT_IP:8443"
 		echo "	Pulling CoreOS live ISO from LAN httpd server: $HTTPD_SERVER"
 		# Find the newest live-iso in the httpd root listing.
-		local iso_name
-		iso_name="$(curl "${curl_tls_opts[@]}" -sf "$HTTPD_SERVER" | sed -n 's/.*href="\([^"]*\)".*/\1/p' | grep -E 'fedora-coreos-.*-live-iso\.x86_64\.iso$' | sort -V | tail -n1)"
+		local iso_name="" listing="" http_try=0
+		while (( http_try < 5 )); do
+			http_try=$(( http_try + 1 ))
+			if ! listing="$(curl "${curl_tls_opts[@]}" -sf --connect-timeout 10 "$HTTPD_SERVER")"; then
+				echo "	WARN: LAN httpd server $HTTPD_SERVER not reachable (attempt $http_try/5), retrying.."
+				sleep 10
+				continue
+			fi
+			iso_name="$(printf '%s\n' "$listing" | sed -n 's/.*href="\([^"]*\)".*/\1/p' | grep -E 'fedora-coreos-.*-live-iso\.x86_64\.iso$' | sort -V | tail -n1)"
+			if [[ -n "$iso_name" ]]; then
+				break
+			fi
+			echo "	WARN: no live ISO in $HTTPD_SERVER listing (attempt $http_try/5), retrying.."
+			sleep 10
+		done
 		if [[ -z "$iso_name" ]]; then
 			echo "  ERR: No CoreOS live ISO found on LAN httpd server $HTTPD_SERVER!"
 			return 1
@@ -384,6 +418,7 @@ pull_coreos_files() {
 		fi
 		# Fetch the detached signature for the ISO and verify it
 		if ! curl "${curl_tls_opts[@]}" -sf -o "$dir/$iso_name.sig" "$HTTPD_SERVER/$iso_name.sig"; then
+			rm -f "$dir/$iso_name.sig"
 			echo "  WARN: Could not fetch .sig for $iso_name from LAN server."
 		fi
 		iso_path="$dir/$iso_name"
@@ -444,25 +479,31 @@ pull_coreos_files() {
 		kernel=""; rootfs=""; initrd=""
 		# Fall through so the retry logic below can re-run.
 	fi
+	# Check the generated files exist before we publish them.
+	if [[ ! -f "$kernel" || ! -f "$rootfs" || ! -f "$initrd" ]]; then
+		if [[ "$DEPLOYMENT_MODE" == "STANDALONE" ]] && (( attempt < 9 )); then
+			echo "	Files missing! failing and retrying.."
+			attempt=$(( attempt + 1 ))
+			pull_coreos_files || return 1
+		else
+			echo "  ERR: CoreOS PXE boot files missing after $(( attempt + 1 )) attempt(s)!"
+			echo "  ERR: Without kernel/rootfs/initrd this server cannot PXE boot clients. Aborting."
+			return 1
+		fi
+	fi
 	# Serve the PXE files from both the tftp and http roots.
-	cp "$kernel" "$rootfs" "$initrd" /var/home/wavelet/http/pxe/
-	cp "$kernel" "$rootfs" "$initrd" /var/lib/tftpboot/
+	cp "$kernel" "$rootfs" "$initrd" /var/home/wavelet/http/pxe/ || return 1
+	cp "$kernel" "$rootfs" "$initrd" /var/lib/tftpboot/ || return 1
 	chown -R wavelet:wavelet "/var/home/wavelet/http/pxe"
-	# Check the generated files exist
 	coreosVersion="$(find $dir/*fedora* | head -n 1)"
 	coreosVersion="${coreosVersion##*coreos-}"
 	coreosVersion="${coreosVersion%%-live*}"
-	if [[ -z "$initrd" ]] || [[ -z "$rootfs" ]] || [[ -z "$kernel" ]]; then
-		echo "	Files missing! failing and retrying.."
-		if (( attempt < 9 )); then
-			(( attempt++ ))
-			pull_coreos_files
-		else
-			echo "	Failed after 9 attempts, likely a network issue!"
-			exit 1
-		fi
+	if [[ -z "$coreosVersion" ]]; then
+		echo "  ERR: Could not determine CoreOS version from $dir; aborting."
+		return 1
 	fi
 	echo "Pulled files: kernel=${kernel##*/} rootfs=${rootfs##*/} initrd=${initrd##*/}"
+	return 0
 }
 
 generate_coreos_image() {
@@ -476,7 +517,11 @@ generate_coreos_image() {
 	# Obtain the CoreOS live ISO and extract the PXE boot files from it
 	# (the unified convergence point for all deployment modes).
 	attempt=0
-	pull_coreos_files
+	if ! pull_coreos_files; then
+		wv_stage 0xFE "CoreOS PXE files unavailable"
+		echo "  ERR: CoreOS files did not pull; PXE service would be non-functional. Aborting."
+		return 1
+	fi
 	cp /var/home/wavelet/config/automated_client_installer.yml ./
 	butane --pretty ./automated_client_installer.yml --output automated_installer.ign
 	cp ./automated_installer.ign /var/home/wavelet/http/ignition/automated_installer.ign

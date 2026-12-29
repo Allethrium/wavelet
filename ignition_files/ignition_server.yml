@@ -135,7 +135,9 @@ systemd:
         SELinuxContext=system_u:system_r:unconfined_service_t:s0
         ExecStartPre=-/usr/sbin/restorecon -v /usr/local/bin/wavelet_install_packages.sh
         ExecStartPre=-/usr/bin/ls -Z /usr/local/bin/wavelet_install_packages.sh /usr/bin/bootc
-        ExecStart=/usr/local/bin/wavelet_install_packages.sh "wavelet_files.tar.gz" "/var/wavelet_keys.csv"
+        ExecStart=/usr/bin/bash -c 'set -o pipefail; /usr/local/bin/wavelet_install_packages.sh "wavelet_files.tar.gz" "/var/wavelet_keys.csv" 2>&1 | /usr/bin/tee /dev/tty1'
+        StandardOutput=journal
+        StandardError=journal
         ExecStartPost=-systemctl reboot
         [Install]
         WantedBy=multi-user.target

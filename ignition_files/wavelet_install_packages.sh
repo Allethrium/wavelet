@@ -20,10 +20,27 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+wv_pick_vt() {
+	# First VT that exists, is not the active one, and has no session on it.
+	local n active
+	active="$(fgconsole 2>/dev/null)" || active=""
+	for n in 2 3 4 5 6 7; do
+		[[ -e "/dev/tty$n" ]] || continue
+		[[ "$n" == "$active" ]] && continue
+		if command -v fuser >/dev/null 2>&1; then
+			fuser -s "/dev/tty$n" 2>/dev/null && continue
+		elif [[ -n "$(ps -t "tty$n" -o pid= 2>/dev/null)" ]]; then
+			continue
+		fi
+		printf '%s' "$n"
+		return 0
+	done
+	return 1
+}
 wv_display_start() {
-	# Starts the progress display
+	# Starts the progress display on its own VT, then switches to it.
 	local unit="$1"; shift
-	local disp="" cand
+	local disp="" cand vt
 	for cand in "$@"; do
 		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
 	done
@@ -31,12 +48,16 @@ wv_display_start() {
 		echo "	Progress display not available; continuing without it."
 		return 0
 	fi
-	local tty_dev="/dev/tty1"
-	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
-	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	if ! vt="$(wv_pick_vt)"; then
+		echo "	No free VT for the progress display; continuing without it."
+		return 0
+	fi
+	setsid "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
-	echo "	Progress display started (unit: $unit)."
+	sleep 1
+	chvt "$vt" 2>/dev/null || echo "	Could not switch to tty$vt; display output is on /dev/tty$vt."
+	echo "	Progress display started on tty$vt (unit: $unit)."
 }
 wv_display_stop() {
 	# Stops the progress display
@@ -355,7 +376,9 @@ provision_server(){
 
 		[Service]
 		Type=oneshot
-		ExecStart=/usr/bin/bash -c '/usr/local/bin/wavelet_install_services.sh'
+		ExecStart=/usr/bin/bash -c 'set -o pipefail; /usr/local/bin/wavelet_install_services.sh 2>&1 | /usr/bin/tee /dev/tty1'
+		StandardOutput=journal
+		StandardError=journal
 		ExecStartPost=systemctl disable wavelet_install_services.service
 
 		[Install]

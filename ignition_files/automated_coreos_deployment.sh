@@ -10,10 +10,27 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+wv_pick_vt() {
+	# First VT that exists, is not the active one, and has no session on it.
+	local n active
+	active="$(fgconsole 2>/dev/null)" || active=""
+	for n in 2 3 4 5 6 7; do
+		[[ -e "/dev/tty$n" ]] || continue
+		[[ "$n" == "$active" ]] && continue
+		if command -v fuser >/dev/null 2>&1; then
+			fuser -s "/dev/tty$n" 2>/dev/null && continue
+		elif [[ -n "$(ps -t "tty$n" -o pid= 2>/dev/null)" ]]; then
+			continue
+		fi
+		printf '%s' "$n"
+		return 0
+	done
+	return 1
+}
 wv_display_start() {
-	# Start the progress display
+	# Start the progress display on its own VT, then switch to it.
 	local unit="$1"; shift
-	local disp="" cand
+	local disp="" cand vt
 	for cand in "$@"; do
 		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
 	done
@@ -21,12 +38,16 @@ wv_display_start() {
 		echo "	Progress display not available; continuing without it."
 		return 0
 	fi
-	local tty_dev="/dev/tty1"
-	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
-	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	if ! vt="$(wv_pick_vt)"; then
+		echo "	No free VT for the progress display; continuing without it."
+		return 0
+	fi
+	setsid "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
-	echo "	Progress display started (unit: $unit)."
+	sleep 1
+	chvt "$vt" 2>/dev/null || echo "	Could not switch to tty$vt; display output is on /dev/tty$vt."
+	echo "	Progress display started on tty$vt (unit: $unit)."
 }
 wv_display_stop() {
 	# Stop the progress display
@@ -158,14 +179,10 @@ efi_mixed_endian_guid(){
     printf '%s-%s-%s-%s-%s\n' "$sw1" "$sw2" "$sw3" "$g4" "$g5"
 }
 
-read_conf_partition(){
-    wv_stage 0x02 "Reading install configuration"
-    echo "Mounting configuration partition, and searching for configuration file.."
+mount_conf(){
     local conf_dir="/mnt/conf"
     local conf_label="${CONF_PART_LABEL:-CONF}"
-    local conf_dev confs conf_file
-    # Locate the bootable/conf partition by filesystem label (fall back to a
-    # label match over all block devices if `blkid -L` is unavailable).
+    local conf_dev
     conf_dev="$(blkid -L "$conf_label" 2>/dev/null || true)"
     if [[ -z "$conf_dev" ]]; then
         conf_dev="$(lsblk -o name,label -lpn | awk -v l="$conf_label" '$2==l {print $1; exit}')"
@@ -181,6 +198,13 @@ read_conf_partition(){
             exit 1
         fi
     fi
+}
+
+read_conf_partition(){
+    wv_stage 0x02 "Reading install configuration"
+    echo "Mounting configuration partition, and searching for configuration file.."
+    local confs conf_file
+    mount_conf
     echo "	Mount located, contents: "
     ls -laht /mnt/conf
     # set logging on the configuration dir
@@ -593,15 +617,16 @@ test_tools(){
 }
 
 main(){
-    # Ensure tools are available during the initial configuration process
-    test_tools
-    # Acquire the configuration file from the conf partition, and configure ignition.
-    read_conf_partition
-    # Start the console progress display
+    # Mount CONF first so the display can be launched before any stage marker is emitted.
+    mount_conf
     trap 'wv_display_stop' EXIT
     wv_display_start "automated_coreos_deployment.service" \
         "/mnt/conf/bin/wavelet_installer_display.sh" \
         "/usr/local/bin/wavelet_installer_display.sh"
+    # Ensure tools are available during the initial configuration process
+    test_tools
+    # Acquire the configuration file from the conf partition, and configure ignition.
+    read_conf_partition
     configure_ignition
     # Finally, install to the detected permanent storage on this system:
     install_operatingSystem

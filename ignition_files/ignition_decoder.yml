@@ -162,7 +162,9 @@ systemd:
         
         [Service]
         Type=oneshot
-        ExecStart=/usr/bin/bash -c '/usr/local/bin/wavelet_install_packages.sh "wavelet_files.tar.gz" "/var/wavelet_decoder_keys.csv"'
+        ExecStart=/usr/bin/bash -c 'set -o pipefail; /usr/local/bin/wavelet_install_packages.sh "wavelet_files.tar.gz" "/var/wavelet_decoder_keys.csv" 2>&1 | /usr/bin/tee /dev/tty1'
+        StandardOutput=journal
+        StandardError=journal
         ExecStartPost=-systemctl reboot
         
         [Install]
