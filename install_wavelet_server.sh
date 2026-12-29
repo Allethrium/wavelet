@@ -572,6 +572,33 @@ download_offline_artifacts(){
             return 1
         fi
     fi
+    # ClamAV definitions for offline virus scanning
+    local clam_dir="$HOME/.config/var/www/clamav"
+    local clam_f
+    mkdir -p "$clam_dir"
+    if ! ls "$clam_dir"/*.cvd >/dev/null 2>&1; then
+        echo "	Downloading ClamAV definitions.."
+        for clam_f in main.cvd daily.cvd bytecode.cvd; do
+            # NOTE: database.clamav.net 403s both HEAD requests and the default
+            # curl User-Agent - use GET with a ClamAV-style UA.
+            if ! curl -fsSL --retry 3 --retry-delay 10 --connect-timeout 15 -A "ClamAV/1.4.0" -o "$clam_dir/$clam_f.tmp" "https://database.clamav.net/$clam_f"; then
+                echo -e "${RED}	Error downloading $clam_f! Aborting.${NC}"
+                rm -f "$clam_dir/$clam_f.tmp"
+                return 1
+            fi
+            if [[ "$(head -c 11 "$clam_dir/$clam_f.tmp")" != "ClamAV-VDB:" ]]; then
+                echo -e "${RED}	$clam_f failed the 'ClamAV-VDB:' magic check! Aborting.${NC}"
+                rm -f "$clam_dir/$clam_f.tmp"
+                return 1
+            fi
+            mv "$clam_dir/$clam_f.tmp" "$clam_dir/$clam_f"
+        done
+        (cd "$clam_dir" && sha256sum main.cvd daily.cvd bytecode.cvd > sha256sums)
+        date -u +%Y-%m-%dT%H:%M:%SZ > "$clam_dir/staged_utc"
+        chmod 0644 "$clam_dir"/*.cvd "$clam_dir/sha256sums" "$clam_dir/staged_utc"
+    else
+        echo "	Using cached ClamAV definitions from www/clamav.."
+    fi
     # UltraGrid continuous AppImage
     if [[ -n "$UGCHECK" ]]; then
     	echo "	Skipping UltraGrid checksum!"
@@ -615,6 +642,17 @@ stage_offline_artifacts(){
         cp "$HOME/.config/var/www"/rpms/*.rpm "$dest/rpms/" || return 1
     else
         echo -e "${RED}	No FFmpeg RPMs found in ~/.config/var/www/rpms.${NC}"
+        return 1
+    fi
+    # ClamAV definitions
+    if ls "$HOME/.config/var/www"/clamav/*.cvd >/dev/null 2>&1; then
+        echo "	Staging ClamAV definitions.."
+        mkdir -p "$dest/clamav"
+        cp "$HOME/.config/var/www"/clamav/*.cvd "$dest/clamav/" || return 1
+        cp "$HOME/.config/var/www"/clamav/sha256sums "$dest/clamav/" || return 1
+        [[ -f "$HOME/.config/var/www/clamav/staged_utc" ]] && cp "$HOME/.config/var/www/clamav/staged_utc" "$dest/clamav/"
+    else
+        echo -e "${RED}	No ClamAV definitions found in ~/.config/var/www/clamav - deployed hosts would have no offline scanner defs.${NC}"
         return 1
     fi
     return 0

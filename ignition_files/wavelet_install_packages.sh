@@ -229,6 +229,16 @@ stage_full_iso_media(){
 	else
 		echo "	WARNING: no RPMs found on install media (rpms/ dir)."
 	fi
+	# ClamAV definitions
+	if ls "$FULL_ISO_MEDIA"/clamav/*.cvd >/dev/null 2>&1; then
+		echo "	Caching ClamAV definitions from install media to /var/lib/clamav.."
+		mkdir -p /var/lib/clamav
+		cp -f "$FULL_ISO_MEDIA"/clamav/* /var/lib/clamav/ || echo "	WARNING: failed to cache ClamAV definitions!"
+		chmod 0644 /var/lib/clamav/* 2>/dev/null
+		chown -R clamupdate:clamupdate /var/lib/clamav 2>/dev/null || true
+	else
+		echo "	WARNING: no clamav/ dir on install media - scanner defs must come from elsewhere."
+	fi
 	local archive name retry
 	for archive in "$FULL_ISO_MEDIA"/images/*.oci.tar; do
 		[[ -f "$archive" ]] || continue

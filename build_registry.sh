@@ -745,6 +745,38 @@ EOF
     echo -e "	MOK certificate served at https://$(hostname -f):8443/MOK.der"
 }
 
+stage_clamav_definitions(){
+    # Stage ClamAV signature databases
+    local clam_dir="$HOME/.config/var/www/clamav"
+    local base_url="https://database.clamav.net"
+    local files=(main.cvd daily.cvd bytecode.cvd)
+    local f
+    mkdir -p "$clam_dir" || return 1
+    echo -e "${GREEN}Staging ClamAV definitions into $clam_dir ..${NC}"
+    for f in "${files[@]}"; do
+        # NOTE: database.clamav.net 403s both HEAD requests and the default
+        # curl User-Agent - use GET with a ClamAV-style UA.
+        if ! curl -fsSL --retry 3 --retry-delay 10 --connect-timeout 15 -A "ClamAV/1.4.0" -o "$clam_dir/$f.tmp" "$base_url/$f"; then
+            echo -e "${RED}	Failed to download $f from $base_url${NC}"
+            rm -f "$clam_dir/$f.tmp"
+            return 1
+        fi
+        # Valid CVDs begin with the 'ClamAV-VDB:' magic string
+        if [[ "$(head -c 11 "$clam_dir/$f.tmp")" != "ClamAV-VDB:" ]]; then
+            echo -e "${RED}	$f failed the 'ClamAV-VDB:' magic check - not a definition database.${NC}"
+            rm -f "$clam_dir/$f.tmp"
+            return 1
+        fi
+        mv "$clam_dir/$f.tmp" "$clam_dir/$f"
+        echo "	Staged $f ($(du -h "$clam_dir/$f" | cut -f1))"
+    done
+    (cd "$clam_dir" && sha256sum "${files[@]}" > sha256sums)
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$clam_dir/staged_utc"
+    chmod 0644 "$clam_dir"/*.cvd "$clam_dir/sha256sums" "$clam_dir/staged_utc"
+    echo -e "${GREEN}	ClamAV definitions staged: $(du -sh "$clam_dir" | cut -f1) total.${NC}"
+    echo -e "	Served at https://$(hostname -f):8443/clamav/"
+}
+
 build_desktopvideo_rpm(){
     # Built FROM the client overlay.
     # Emits kmod-decklink + desktopvideo-userspace into the shared rpms cache for Containerfile.decklink to consume.
@@ -1011,6 +1043,10 @@ configure_registry
 configure_httpd
 # Registry seems problematic unless restarted twice?
 systemctl --user restart registry.service
+
+stage_clamav_definitions || {
+    echo -e "${RED}ClamAV staging failed - LAN/FULL hosts will seed via freshclam fallback only.${NC}"
+}
 
 # Detect the FCOS version of the CHOSEN stream (not a hardcoded threshold -
 # stable will eventually roll onto bootc-era Fedora releases itself).

@@ -3754,7 +3754,8 @@ async function handleInputEvents(event) {
 			}
 			// Refresh the rendered label + tooltip from instance state
 			if (inputInstance.element) {
-				let activateButton = inputInstance.element.querySelector('.btn__label');
+				// Prevent clobbering the RENAME button
+				let activateButton = inputInstance.element.querySelector('a.btn[data-type="INPUT"] .btn__label');
 				if (activateButton) {
 					let textSpan = activateButton.querySelector('span');
 					if (textSpan) {

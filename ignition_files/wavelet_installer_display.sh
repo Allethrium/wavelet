@@ -291,8 +291,16 @@ process_line() {
 }
 
 unit_active() {
+	# oneshot units read "activating" for the whole duration of ExecStart
 	[[ -n "$UNIT" ]] || return 1
-	systemctl is-active --quiet "$UNIT" 2>/dev/null
+	local st
+	st="$(systemctl show -p ActiveState --value "$UNIT" 2>/dev/null)"
+	case "$st" in
+		active|activating|deactivating|reloading) return 0;;
+	esac
+	[[ -n "$st" ]] && return 1
+	# No answer from systemd: fall back to whether our parent still exists.
+	[[ "$(ps -o ppid= -p $$ 2>/dev/null | tr -d ' ')" != "1" ]]
 }
 
 cleanup() {

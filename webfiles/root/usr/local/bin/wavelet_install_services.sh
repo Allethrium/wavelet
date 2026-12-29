@@ -699,6 +699,125 @@ generate_decoder_ignition(){
 	chown -R wavelet:wavelet "/var/home/wavelet/http"
 }
 
+# ClamAV definition seeding (offline-safe)
+CLAMAV_DB_DIR="/var/lib/clamav"
+CLAMAV_FILES=(main.cvd daily.cvd bytecode.cvd)
+CLAMAV_SEED_AGE_DAYS=9999
+
+clamav_verify_set(){
+	# checksum + magic validation of a staged set.
+	local dir="$1" f
+	for f in sha256sums "${CLAMAV_FILES[@]}"; do
+		[[ -s "$dir/$f" ]] || return 1
+	done
+	(cd "$dir" && sha256sum -c sha256sums >/dev/null 2>&1) || return 1
+	for f in "${CLAMAV_FILES[@]}"; do
+		[[ "$(head -c 11 "$dir/$f")" == "ClamAV-VDB:" ]] || return 1
+	done
+	return 0
+}
+
+clamav_seed_from_dir(){
+	# clamav_seed_from_dir
+	local dir="$1" f epoch
+	clamav_verify_set "$dir" || { echo "	[clamav] Definition set in $dir failed verification."; return 1; }
+	mkdir -p "$CLAMAV_DB_DIR"
+	local owner="root" group="root"
+	getent passwd clamupdate >/dev/null 2>&1 && { owner="clamupdate"; group="clamupdate"; }
+	chown "$owner:$group" "$CLAMAV_DB_DIR"
+	chmod 0750 "$CLAMAV_DB_DIR"
+	for f in "${CLAMAV_FILES[@]}"; do
+		[[ "$dir/$f" == "$CLAMAV_DB_DIR/$f" ]] || install -o "$owner" -g "$group" -m 0644 "$dir/$f" "$CLAMAV_DB_DIR/$f" || return 1
+	done
+	CLAMAV_SEED_AGE_DAYS=9999
+	if [[ -s "$dir/staged_utc" ]]; then
+		epoch="$(date -u -d "$(cat "$dir/staged_utc")" +%s 2>/dev/null)"
+		[[ -n "$epoch" ]] && CLAMAV_SEED_AGE_DAYS=$(( ( $(date -u +%s) - epoch ) / 86400 ))
+	fi
+	# Mirror onto our webroot so clients can pull the same set.
+	if [[ -d /var/home/wavelet/http ]]; then
+		mkdir -p /var/home/wavelet/http/clamav
+		for f in sha256sums staged_utc "${CLAMAV_FILES[@]}"; do
+			[[ -f "$dir/$f" ]] && cp -f "$dir/$f" /var/home/wavelet/http/clamav/
+		done
+		chmod 0644 /var/home/wavelet/http/clamav/* 2>/dev/null
+		echo "	[clamav] Definitions available to clients at https://${SVR_HOSTNAME:-<server>}:8443/clamav/ (server copy age: ${CLAMAV_SEED_AGE_DAYS}d)."
+	fi
+	echo "	[clamav] Seeded $(du -sh "$CLAMAV_DB_DIR" | cut -f1) (server copy age: ${CLAMAV_SEED_AGE_DAYS}d)."
+	return 0
+}
+
+clamav_fetch_set(){
+	# pull a staged set from httpd root, verify it, and install
+	local base="$1"; shift
+	local tls=("$@") tmp f
+	echo "	[clamav] Trying $base"
+	tmp="$(mktemp -d /tmp/clamav-seed.XXXXXX)" || return 1
+	if ! curl "${tls[@]}" -sf --connect-timeout 10 -o "$tmp/sha256sums" "$base/sha256sums"; then
+		echo "	[clamav] No staged definition set at $base (no sha256sums manifest)."
+		rm -rf "$tmp"
+		return 1
+	fi
+	curl "${tls[@]}" -sf --connect-timeout 10 -o "$tmp/staged_utc" "$base/staged_utc" 2>/dev/null || true
+	for f in "${CLAMAV_FILES[@]}"; do
+		if ! curl "${tls[@]}" -sf --connect-timeout 60 -o "$tmp/$f" "$base/$f"; then
+			echo "	[clamav] Incomplete set at $base (missing $f)."
+			rm -rf "$tmp"
+			return 1
+		fi
+	done
+	if ! clamav_verify_set "$tmp"; then
+		echo "	[clamav] Verification FAILED for set from $base - refusing."
+		rm -rf "$tmp"
+		return 1
+	fi
+	clamav_seed_from_dir "$tmp"
+	rm -rf "$tmp"
+}
+
+seed_clamav_definitions(){
+	# STANDALONE: internet is guaranteed here, go straight to the source.
+	if [[ "${DEPLOYMENT_MODE:-}" == "STANDALONE" ]]; then
+		echo "	[clamav] STANDALONE deployment - pulling definitions directly from database.clamav.net."
+		freshclam
+		return $?
+	fi
+
+	local seeded=0
+	# FULL: defs were cached to /var/lib/clamav during first boot
+	#    (stage_full_iso_media) because the install USB may be gone by now.
+	if [[ "${DEPLOYMENT_MODE:-}" == "FULL" ]] && clamav_seed_from_dir "$CLAMAV_DB_DIR"; then
+		seeded=1
+	fi
+	# LAN: httpd staged by build_registry.sh at DEPLOYMENT_IP
+	if (( ! seeded )) && [[ -n "${DEPLOYMENT_IP:-}" ]]; then
+		local tls=() ca
+		for ca in "/etc/docker/certs.d/${DEPLOYMENT_IP}:5000/ca.crt" \
+		          "/var/home/wavelet/config/deployment_ca.crt"; do
+			[[ -f "$ca" ]] && { tls=(--cacert "$ca"); break; }
+		done
+		(( ${#tls[@]} )) || tls=(--insecure)
+		clamav_fetch_set "https://${DEPLOYMENT_IP}:8443/clamav" "${tls[@]}" && seeded=1
+	fi
+	# FALLBACK: try freshclam anyway
+	if (( ! seeded )); then
+		echo "	[clamav] No usable staged definitions - attempting direct freshclam (only works with internet).."
+		if freshclam; then
+			echo "	[clamav] freshclam updated definitions successfully."
+			return 0
+		fi
+		echo "	[clamav] ERROR: freshclam failed - host is offline and no staged definitions were available."
+		echo "	[clamav] ERROR: clamscan will fail closed (media rejection: SCANNER_UNAVAILABLE) until this is resolved."
+		return 1
+	fi
+	# STALE: Best-effort refresh
+	if (( CLAMAV_SEED_AGE_DAYS > ${CLAMAV_STALE_DAYS:-7} )); then
+		echo "	[clamav] WARN: server-side definitions are ${CLAMAV_SEED_AGE_DAYS}d old - attempting freshclam refresh."
+		freshclam || echo "	[clamav] WARN: freshclam refresh failed (offline?); keeping staged set."
+	fi
+	return 0
+}
+
 coreos_systemd_fix(){
 	# Fix AVAHI, otherwise NDI won't function correctly
 	# https://www.linuxfromscratch.org/blfs/view/svn/basicnet/avahi.html
@@ -1026,7 +1145,9 @@ echo -e "	PXE bootable images completed and populated in http serverdir, client 
 rm -rf "/var/home/wavelet/pxe"
 
 # Generate base layer virus checking and ensure everything is up to date
-freshclam
+if ! seed_clamav_definitions; then
+    echo "  WARN: ClamAV definition seeding failed - clamscan will fail closed until defs are available."
+fi
 # Rkhunter doesn't expect proper coreos directories so that might be more problematic here.  The propupd function would be nice, however.
 
 # Generate UltraGrid squashfs dir so we don't need to worry about FUSE for some uses (reflector/hd-rum-translator)
