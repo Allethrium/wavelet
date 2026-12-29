@@ -88,6 +88,15 @@ generate_local_args(){
 			if [[ "$element" == file:* ]]; then
 				local loopPath="${element#file:}"
 				loopPath="${loopPath%:loop}"
+				# Check the file before adding potentially breaking option to UltraGrid cmdline
+				if [[ ! -s "$loopPath" ]]; then
+					echo "	ERR: loop media file missing or empty: $loopPath"
+					echo "	Refusing to generate encoder unit with unavailable input."
+					systemctl --user stop UltraGrid.Encoder.service 2>/dev/null || true
+					KEYNAME="/HOSTS/$hostNameSys/control/encoder_ready"; KEYVALUE="0"; write_etcd_global &
+					KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC loop media missing"; write_etcd_global &
+					exit 1
+				fi
 				local loopModeVar="LOOPMODE_${loopPath//[^[:alnum:]]/_}"
 				element="file:${loopPath}"
 				if [[ "${!loopModeVar:-1}" == "1" ]]; then
@@ -286,14 +295,13 @@ generate_systemd_unit(){
 	done < <(timeout 10 journalctl --user -u UltraGrid.Encoder -f 2>/dev/null)
 	if (( encoderReady )); then
 		echo "	Multiple UltraGrid log patterns detected, encoder is encoding!"
-		KEYDATA="
-put /HOSTS/$hostNameSys/control/encoder_ready \"1\"
-put /HOSTS/$hostNameSys/control/healthStatus \"OK: ENC STARTUP SUCCESS\"
-
-"
-		write_etcd_txn "$KEYDATA" &
+		KEYNAME="/HOSTS/$hostNameSys/control/encoder_ready"; KEYVALUE="1"; write_etcd_global &
+		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="OK: ENC STARTUP SUCCESS"; write_etcd_global &
 	else
 		echo "	Timeout waiting for encoder startup signatures."
+		echo "	Stopping encoder unit so a bad input cannot be retried indefinitely.."
+		systemctl --user stop UltraGrid.Encoder.service 2>/dev/null || true
+		KEYNAME="/HOSTS/$hostNameSys/control/encoder_ready"; KEYVALUE="0"; write_etcd_global &
 		KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC STARTUP FAILURE"; write_etcd_global &
 		exit 1
 	fi
@@ -319,14 +327,50 @@ set_channelIndex(){
 	if [[ "$requestedInputHash" =~ ^[0-2]$ ]]; then
 		echo "	Skipping static input processing.."
 	else
-		if [[ -n "$devicePath" ]]; then
+		# USB-LOOP inputs are not resolvable via devpath_lookup
+		local loopEntry loopSrc loopPathLabel
+		KEYNAME="/HOSTS/$hostNameSys/inputs/$requestedInputHash"; read_etcd_global
+		loopEntry="$printvalue"
+		if [[ "$loopEntry" == *"USB-LOOP"* ]]; then
+			loopSrc="${loopEntry#*;}"
+			loopSrc="${loopSrc#*;}"
+			loopSrc="${loopSrc%%;*}"
+			devicePath="${loopSrc%/*}"
+			loopPathLabel="${loopSrc##*/}"
+			if [[ -z "$devicePath" || -z "$loopPathLabel" || "$devicePath" == "$loopSrc" ]]; then
+				echo "	ERR: cannot parse USB-LOOP media path from entry: $loopEntry"
+				KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC bad loop entry"; write_etcd_global &
+				exit 1
+			fi
+			if [[ ! -s "$devicePath" ]]; then
+				# If the media is gone, stop the encoder so it cannot keep retrying a missing file.
+				echo "	ERR: USB-LOOP media file missing or empty: $devicePath"
+				systemctl --user stop UltraGrid.Encoder.service 2>/dev/null || true
+				KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC loop media missing"; write_etcd_global &
+				exit 1
+			fi
+			local mapLine
+			mapLine="$(grep -F " -t file:${devicePath} " "$deviceMapFile" || true)"
+			[[ -z "$mapLine" ]] && mapLine="$(grep -F " -t file:${devicePath}:loop " "$deviceMapFile" || true)"
+			if [[ -n "$mapLine" ]]; then
+				channelIndex="$(cut -d ',' -f1 <<<"$mapLine")"
+				echo "	USB-LOOP input $requestedInputHash mapped to channel index: $channelIndex ($devicePath)"
+			else
+				echo "	ERR: USB-LOOP input $requestedInputHash not present in device map (expected -t file:${devicePath})"
+				KEYNAME="/HOSTS/$hostNameSys/control/healthStatus"; KEYVALUE="ERR: ENC loop input unmapped"; write_etcd_global &
+				exit 1
+			fi
+		elif [[ -n "$devicePath" ]]; then
 			# This should be populated from the controller call site
 			printvalue="$devicePath"
 		else
 			KEYNAME="/HOSTS/$hostNameSys/inputs/devpath_lookup/$requestedInputHash"; read_etcd_global
 		fi
 #	    echo "	Device path lookup result for $requestedInputHash is: $printvalue"
-		if [[ -z "$printvalue" ]]; then
+		# USB-LOOP already resolved channelIndex above
+		if [[ "$loopEntry" == *"USB-LOOP"* ]]; then
+			printvalue=""
+		elif [[ -z "$printvalue" ]]; then
 			echo "	Device path lookup failure! Continue to fallback for net device.."
 			printvalue="netDevIndirect"
 		else

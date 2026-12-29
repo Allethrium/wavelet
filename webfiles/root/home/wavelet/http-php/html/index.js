@@ -540,8 +540,34 @@ class Input {
 		if (this.loopMode === undefined && this.subType === "USB-LOOP") {
 			this.loopMode = "1";
 		}
+		// USB-LOOP packed format (7 fields):
+		// HOSTNAME;LABEL;SOURCE PATH/LABEL;FILENAME;SHA256;DEVICE_TYPE_CLASS;DEVICE_TYPE
+		// fileName and sha256 hash are surfaced as the hover tooltip for validation.
+		if (this.subType === "USB-LOOP" && this.keyFull) {
+			const kp = this.keyFull.split(';');
+			if (kp.length >= 7) {
+				this.fileName = kp[3];
+				this.sha256 = kp[4];
+			}
+		}
 		// Add update tracking
 		this.lastUpdate = null; // TODO - should be timestamp
+	}
+	// The "FILE: " prefix is UI-side for USB loop inputs;
+	// the packed entry only carries the bare file extension for brevity I.E ".mp4"
+	get displayLabel() {
+		if (this.subType === "USB-LOOP") {
+			return "FILE: " + (this.labelText || "");
+		}
+		return this.labelText;
+	}
+	get evidenceTooltip() {
+		if (this.subType === "USB-LOOP" && this.fileName) {
+			return this.sha256
+				? `${this.fileName}\nsha256: ${this.sha256}`
+				: `${this.fileName}`;
+		}
+		return null;
 	}
 }
 
@@ -1465,7 +1491,7 @@ function buildDropdownOptions(groupInstance) {
 	// console.log(`buildDropdownOptions: Processing group ${groupHash} (${groupItem.label})`);
 	const localInputs = Array.from(groupInstance.inputs.values()).map(entry => {
 		const inputHash = entry.hashID;
-		const inputLabel = entry.labelText || entry.inputLabel;
+		const inputLabel = entry.displayLabel || entry.labelText || entry.inputLabel;
 		return { inputHash, inputLabel };
 	});
 	if (localInputs.length > 0) {
@@ -1499,7 +1525,7 @@ function buildDropdownOptions(groupInstance) {
 			groupHash: hash,
 			groupLabel: group.controls.label,
 			inputHash: group.controls.sourceHash,
-			inputLabel: group.inputs.get(group.controls.sourceHash)?.labelText || 'NULL'
+			inputLabel: (group.inputs.get(group.controls.sourceHash)?.displayLabel) || group.inputs.get(group.controls.sourceHash)?.labelText || 'NULL'
 		}))
 		.filter(entry => entry.inputLabel && entry.inputLabel !== 'NULL'); // Filter out entries with null/empty labels to avoid potential loops
 	// console.debug("Other group inputs:", otherGroupInputs);
@@ -2883,11 +2909,18 @@ function createInputElement(inputInstance) {
 		parentHash: inputInstance.hashID,
 		groupHash: parentHost.controls.GROUP,
 		title: "Activate This Input",
-		dataLabel: inputInstance.labelText,
+		dataLabel: inputInstance.displayLabel,
 		operation: "activate_input",
 		value: inputInstance.hashID,
 		buttonCategory: "INPUT",
 	});
+	// USB loop inputs carry a tooltip
+	const evTip = inputInstance.evidenceTooltip;
+	if (evTip !== null && activateButton) {
+		activateButton.title = evTip;
+		const tipSpan = activateButton.querySelector('.btn__label');
+		if (tipSpan) tipSpan.title = evTip;
+	}
 	if (window.root.globals.lowInformationMode === false) {
 		// Create an input relabel button. The backend case is 'inputRelabel' under
 		// type HOST: $hashID is the input, $parentHash is the OWNING HOST, and the
@@ -2969,7 +3002,7 @@ function createInputElement(inputInstance) {
 			initialValue: inputInstance.loopMode ?? "1"
 		});
 		loopToggle.title = "On: UltraGrid loops this video file continuously. Off: the file plays once, then the display reverts to this group's default Loop (static image) option.";
-		deviceControlsDiv.appendChild(document.createTextNode(` USB-LOOP`));
+		// No redundant subType text node here
 		deviceControlsDiv.appendChild(loopToggle);
 	}
 	// USB
@@ -2978,8 +3011,8 @@ function createInputElement(inputInstance) {
 	// 	no special controls
 	// MIPI
 	// 	no special controls
-	// Other?
-	// 	?????
+	// FILE
+	// 	loop enable / disable
 	divEntry.appendChild(activateButton);
 	if (deviceControlsDiv.children.length > 0) {
 		divEntry.appendChild(deviceControlsDiv);
@@ -3618,9 +3651,13 @@ async function handleInputEvents(event) {
 			let parts = event.key.split('/');
 			let hostHash = parts[1];
 			let inputHash = parts[3];
+			if (parts[4] === "control") {
+				console.info("Control event for unknown input, skipping creation:", event.key);
+				return;
+			}
 			let valueParts = (event.value || '').split(';');
 			let labelText = valueParts[1] || "Input " + inputHash.substring(0, 8);
-			let subType = valueParts[4] || valueParts[3] || "net";
+			let subType = valueParts[valueParts.length - 1] || valueParts[3] || "net";
 			try {
 				// Check if host already exists in registry
 				let hostInstance = window.root.hosts.get(hostHash);
@@ -3705,22 +3742,31 @@ async function handleInputEvents(event) {
 			// Parse the value to extract input details
 			let valuePartsUpdate = (event.value || '').split(';');
 			let labelTextUpdate = valuePartsUpdate[1] || inputInstance.labelText;
-			// Keep the full device string current
 			if (event.value) {
 				inputInstance.keyFull = event.value;
+				if (inputInstance.subType === "USB-LOOP" && valuePartsUpdate.length >= 7) {
+					inputInstance.fileName = valuePartsUpdate[3];
+					inputInstance.sha256 = valuePartsUpdate[4];
+				}
 			}
 			if (labelTextUpdate !== inputInstance.labelText) {
 				inputInstance.labelText = labelTextUpdate;
-				// Update DOM element text if it exists
-				if (inputInstance.element) {
-					let activateButton = inputInstance.element.querySelector('.btn__label');
-					if (activateButton) {
-						let textSpan = activateButton.querySelector('span');
-						if (textSpan) {
-							textSpan.textContent = labelTextUpdate;
-							activateButton.dataset.label = labelTextUpdate;
-						}
+			}
+			// Refresh the rendered label + tooltip from instance state
+			if (inputInstance.element) {
+				let activateButton = inputInstance.element.querySelector('.btn__label');
+				if (activateButton) {
+					let textSpan = activateButton.querySelector('span');
+					if (textSpan) {
+						textSpan.textContent = inputInstance.displayLabel;
+						activateButton.dataset.label = inputInstance.displayLabel;
 					}
+				}
+				const evTip = inputInstance.evidenceTooltip;
+				if (evTip !== null) {
+					activateButton.title = evTip;
+					const btnRoot = activateButton.closest('a');
+					if (btnRoot) btnRoot.title = evTip;
 				}
 			}
 		}

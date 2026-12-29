@@ -1265,14 +1265,14 @@ ACTION=="remove", SUBSYSTEM=="video4linux", ENV{DEVNAME}=="/dev/video*", \
     RUN+="/usr/local/bin/wavelet_detectv4l.sh remove %E{DEVNAME}"
 EOF
 	chmod 0644 "/etc/udev/rules.d/80-wavelet-encoder.rules"
-	# Allow mounting USB media rule for file playback functionality
+	# USB media rule for file playback functionality.
 	cat > "/etc/udev/rules.d/81-wavelet-loopmedia.rules" << EOF
 ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_PATH}=="*usb*", \\
-    ENV{ID_FS_TYPE}!="", \\
-    RUN+="/usr/local/bin/wavelet_detectv4l.sh loopmount %N"
+    ENV{ID_FS_TYPE}!="", TAG+="systemd", \\
+    ENV{SYSTEMD_WANTS}+="wavelet-usbmedia@%k.service"
 
 ACTION=="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_PATH}=="*usb*", \\
-    RUN+="/usr/local/bin/wavelet_detectv4l.sh loopremove %N"
+    RUN+="/usr/local/bin/wavelet_usbmedia.sh cleanup %k"
 EOF
 	chmod 0644 "/etc/udev/rules.d/81-wavelet-loopmedia.rules"
 	# Other files

@@ -1060,7 +1060,7 @@ event_generate_hotplug(){
 		[Install]
 		WantedBy=default.target
 	EOF
-	# USB video stick playback.
+	# USB video stick playback mount service
 	cat > "/var/home/wavelet/.config/systemd/user/wavelet_loopmedia@.service" <<-EOF
 		[Unit]
 		Description=USB Loop Media Processing for %i

@@ -518,89 +518,7 @@ put $BASEKEYNAME/control/inputUpdate \"1\"
 	fi
 }
 
-# File playback handlers
-loop_normalize_devnode(){
-	# normalize paths to /dev/sdXN
-	local dn="$1"
-	dn="${dn//\\x2f//}"
-	dn="${dn//\\x5c//}"
-	[[ "$dn" != /* ]] && dn="/$dn"
-	echo "$dn"
-}
-
-loop_mount_device(){
-	# Mount read-only with no exec then delegate processing to the wavelet user session.
-	local devnode; devnode="$(loop_normalize_devnode "$1")"
-	local escaped="${devnode//\//_}"
-	local mountPoint="/run/loopmedia/${escaped}"
-	local fstype
-	fstype="$(blkid -o value -s TYPE "$devnode" 2>/dev/null)"
-	if [[ -z "$fstype" ]]; then
-		echo "	loopmount: $devnode has no recognizable filesystem, noop." >&2
-		exit 0
-	fi
-	if mountpoint -q "$mountPoint" 2>/dev/null; then
-		echo "	loopmount: $mountPoint already mounted, skipping." >&2
-	else
-		mkdir -p "$mountPoint"
-		local opts="ro,nodev,noexec,nosuid"
-		case "$fstype" in
-			vfat|exfat|ntfs|fuseblk)
-				# Give the wavelet user read access on filesystems without unix ownership
-				opts="$opts,uid=1337,gid=1337,fmask=0137,dmask=0077"
-				;;
-		esac
-		if ! mount -t "$fstype" -o "$opts" "$devnode" "$mountPoint"; then
-			echo "	loopmount: failed to mount $devnode ($fstype) read-only, noop." >&2
-			rmdir "$mountPoint" 2>/dev/null
-			exit 1
-		fi
-	fi
-	# Userland handles copy-to-RAM, clamscan, ffprobe, input registration.
-	# A detached root-side watcher blocks on the user unit and then releases the
-	# mount: immediately on failure (NOOP policy), or on success once the RAM copy
-	# is the sole playback source.  systemd-run keeps this out of the udev event
-	# timeout (large-file scans run for minutes).
-	systemd-run --collect --quiet \
-		--unit="wavelet-loopmedia-watch-$(date +%s)" \
-		--description="Loop media watch for $devnode" \
-		/usr/local/bin/wavelet_detectv4l.sh loopwatch "$devnode" || true
-}
-
-loop_watch_device(){
-	# Root side, spawned by loop_mount_device via systemd-run.  Blocks on the
-	# wavelet-userland processing unit, then unmounts.  Failure (NOOP) unmounts
-	# immediately; success unmounts too — the validated file now lives in RAM and
-	# nothing reads from the stick afterwards.  Releasing the mount also retires
-	# the filesystem-driver attack surface for the lifetime of playback.
-	local devnode; devnode="$(loop_normalize_devnode "$1")"
-	local escaped="${devnode//\//_}"
-	local mountPoint="/run/loopmedia/${escaped}"
-	local rc=0
-	machinectl shell wavelet@ "/usr/bin/bash" -c \
-		"systemctl --user start wavelet_loopmedia@${escaped}.service" || rc=$?
-	if (( rc != 0 )); then
-		echo "	loopwatch: processing failed (rc=$rc), unmounting $devnode immediately (NOOP)." >&2
-	else
-		echo "	loopwatch: processing complete, releasing $devnode (media plays from RAM)." >&2
-	fi
-	umount "$mountPoint" 2>/dev/null || umount -l "$mountPoint" 2>/dev/null || true
-	rmdir "$mountPoint" 2>/dev/null || true
-}
-
-loop_unmount_device(){
-	# Unmount and cleanup USB drive source
-	local devnode; devnode="$(loop_normalize_devnode "$1")"
-	local escaped="${devnode//\//_}"
-	local mountPoint="/run/loopmedia/${escaped}"
-	local timestamp; timestamp="$(date +"%T")"
-	machinectl shell wavelet@ "/usr/bin/bash" -c \
-		"systemctl --user enable wavelet_loopmedia_delete@${timestamp}-${escaped}.service --now" || true
-	# Lazy unmount so a stuck read on the disappearing media cannot wedge udev.
-	umount -l "$mountPoint" 2>/dev/null || true
-	rmdir "$mountPoint" 2>/dev/null || true
-}
-
+# File playback
 disable_usb_autosuspend(){
 	# Disables USB power management, which may interfere and cause frame drops
 	USB_DEVICE="$1"
@@ -628,6 +546,7 @@ disable_usb_autosuspend(){
 
 
 # Note - this will generate an awfully large number of logs!
+install -d -m 755 "/var/home/wavelet/logs" 2>/dev/null || true
 logName="/var/home/wavelet/logs/detectv4l.log" 2>&1
 #if [[ -e $logName || -L $logName ]] ; then
 #	i=0
@@ -679,37 +598,22 @@ for i in "$@"; do
 		"redetect")
 			function="redetect"; usbPath="$2"; echo -e "\n\nPerforming $function for all local devices"; detect_self
 		;;
-		"loopmount"*)
-			# Root (udev RUN+) mount read-only and delegate to wavelet userland
-			function="loopmount"; echo -e "\n\nPerforming $function for $2"; loop_mount_device "$2"
-		;;
-		"loopremove"*)
-			# Root (udev RUN+) deregister in userland, then unmount
-			function="loopremove"; echo -e "\n\nPerforming $function for $2"; loop_unmount_device "$2"
-		;;
-		"loopwatch"*)
-			# Root side (systemd-run transient): block on userland processing,
-			# then release the mount (immediately on NOOP/failure)
-			function="loopwatch"; echo -e "\n\nPerforming $function for $2"; loop_watch_device "$2"
-		;;
 		"loopprocess"*)
-			# Wavelet userland (wavelet_loopmedia@.service) instance is the escaped devnode
+			# Wavelet userland wavelet_loopmedia@.service
+			# instance is the kernel name (sda1).
 			function="loopprocess"
-			devnode="${2//_//}"
-			echo -e "\n\nPerforming $function for $devnode"
-			loop_media_process "$devnode"
+			echo -e "\n\nPerforming $function for $2"
+			loop_media_process "/dev/$2"
 		;;
 		"loopdelete"*)
-			# Wavelet userland (wavelet_loopmedia_delete@.service) instance may carry a timestamp prefix
 			function="loopdelete"
 			if [[ "$2" == *-_* ]]; then
-				escapedInstance="${2##*-}"
+				kernelName="${2##*-}"
 			else
-				escapedInstance="$2"
+				kernelName="$2"
 			fi
-			devnode="${escapedInstance//_//}"
-			echo -e "\n\nPerforming $function for $devnode"
-			loop_media_remove "$devnode"
+			echo -e "\n\nPerforming $function for $kernelName"
+			loop_media_remove "/dev/$kernelName"
 		;;
 		*)
 			exit 0

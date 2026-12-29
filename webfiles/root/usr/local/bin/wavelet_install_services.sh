@@ -1017,6 +1017,32 @@ cat > "/etc/systemd/system/wavelet_copyfiles.service" <<-EOF
 	[Install]
 	WantedBy=multi-user.target
 EOF
+# System-side USB media handling.
+cat > "/etc/systemd/system/wavelet-usbmedia@.service" <<-EOF
+	[Unit]
+	Description=System-side USB media mount for /dev/%i
+
+	[Service]
+	Type=oneshot
+	RemainAfterExit=no
+	# Must outlive the userland processing unit (wavelet_loopmedia@, 900s) or a
+	# long scan would be SIGKILLed mid-copy.
+	TimeoutStartSec=960
+	ExecStart=/usr/local/bin/wavelet_usbmedia.sh mount %i
+	# Bounded mount lifetime: always release the stick after processing settles,
+	# including failure/timeout/kill paths.  Hostile filesystem images are only
+	# engaged by the kernel while actively scanning.
+	ExecStopPost=/usr/local/bin/wavelet_usbmedia.sh release %i
+EOF
+cat > "/etc/systemd/system/wavelet-usbmedia-cleanup@.service" <<-EOF
+	[Unit]
+	Description=System-side USB media release for /dev/%i
+
+	[Service]
+	Type=oneshot
+	RemainAfterExit=no
+	ExecStart=/usr/local/bin/wavelet_usbmedia.sh cleanup %i
+EOF
 systemctl daemon-reload
 systemctl enable --now var-wavelet_ramfs.mount var-home-wavelet-ramfs.mount wavelet_copyfiles.service
 
