@@ -162,7 +162,7 @@ prepare_host(){
 
 		[Service]
 		Type=oneshot
-		ExecStart=-/usr/bin/plymouth-set-default-theme -R tribar
+		ExecStart=-/usr/bin/plymouth-set-default-theme spinfinity
 		RemainAfterExit=yes
 		ExecStartPost=/bin/systemctl disable set-plymouth-theme.service
 
