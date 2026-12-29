@@ -1,5 +1,39 @@
 #!/usr/bin/bash
 
+wv_stage() {
+	local msg="WAVELET INSTALLER: $1${2:+ $2}"
+	echo "$msg"
+	if command -v systemd-cat >/dev/null 2>&1; then
+		printf '%s\n' "$msg" | systemd-cat -t wavelet-installer 2>/dev/null
+	fi
+	return 0
+}
+
+WV_DISPLAY_PID=""
+wv_display_start() {
+	# Start the progress display
+	local unit="$1"; shift
+	local disp="" cand
+	for cand in "$@"; do
+		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+	done
+	if [[ -z "$disp" ]]; then
+		echo "	Progress display not available; continuing without it."
+		return 0
+	fi
+	local tty_dev="/dev/tty1"
+	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
+	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	WV_DISPLAY_PID=$!
+	disown "$WV_DISPLAY_PID" 2>/dev/null
+	echo "	Progress display started (unit: $unit)."
+}
+wv_display_stop() {
+	# Stop the progress display
+	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
+	WV_DISPLAY_PID=""
+}
+
 # This script is a modification of that provided on:
 # https://dustymabe.com/2020/04/04/automating-a-custom-install-of-fedora-coreos/
 # It attempts to detect common block devices and configure the initial automation live installer for that device.
@@ -7,6 +41,7 @@
 # 11/2026 Update - we now handle the ignition customization pass here
 
 install_operatingSystem() {
+    wv_stage 0x04 "Locating target disk"
     # Dynamically detect which device to install to.
     nvme=$(lsblk -o name -lpn | grep "/dev/nvme" | head -n 1)
     sata=$(lsblk -o name -lpn | grep "/dev/sd" | head -n 1)
@@ -22,16 +57,20 @@ install_operatingSystem() {
             echo -e "EMMC Flash device discovered!"
         else
             echo -e "NO device discovered! Installation cannot continue."
+            wv_stage 0xFE "No target disk discovered"
             exit 1
     fi
     echo -e "\nInstalling to $install_device"
     echo -e "IP address is: $(hostname -I)"
+    wv_stage 0x05 "Writing Wavelet to disk"
     if ! coreos-installer install --ignition="$ignition_file" "$install_device"; then
         echo -e "ERROR: coreos-installer failed! System will NOT reboot." >&2
+        wv_stage 0xFE "coreos-installer failed"
         exit 1
     else
         # Force the NEXT boot onto the installed disk so the machine cannot loop
         # back into PXE/USB after reboot.
+        wv_stage 0x06 "Configuring boot handoff"
         if ! set_efi_bootnext; then
             echo -e "${RED}
 	######################################################
@@ -48,6 +87,7 @@ install_operatingSystem() {
             echo -e "Installation successful. Rebooting into installed system..."
             sleep 5
         fi
+        wv_stage 0xFF "Installation complete"
     	/usr/bin/systemctl --no-block reboot
     fi
 }
@@ -119,6 +159,7 @@ efi_mixed_endian_guid(){
 }
 
 read_conf_partition(){
+    wv_stage 0x02 "Reading install configuration"
     echo "Mounting configuration partition, and searching for configuration file.."
     local conf_dir="/mnt/conf"
     local conf_label="${CONF_PART_LABEL:-CONF}"
@@ -167,6 +208,7 @@ read_conf_partition(){
 
 configure_ignition(){
 	# Most of this formerly lived in install_wavelet_server.sh, and customizes the ignition files.
+	wv_stage 0x03 "Building system configuration"
 	local startDir; startDir="$(pwd)"
 	scratchDir="$(mktemp -d)"
 	cd "$scratchDir" || { echo -e "${RED}ERROR: could not enter scratch dir $scratchDir.${NC}" >&2; exit 1; }
@@ -183,6 +225,7 @@ configure_ignition(){
 	)
 	local bin_files=(
     	bin/wavelet_install_packages.sh
+		bin/wavelet_installer_display.sh
 	)
 	for f in "${conf_files[@]}"; do
 		if [[ -f "/mnt/conf/$f" ]]; then
@@ -506,6 +549,7 @@ full_deployment(){
 
 test_tools(){
 	# Small function to test for necessary tools
+	wv_stage 0x01 "Checking installer tools"
 	completeTools=1
 	missingToolsArray=()
 	toolsArray=(
@@ -535,6 +579,11 @@ main(){
     test_tools
     # Acquire the configuration file from the conf partition, and configure ignition.
     read_conf_partition
+    # Start the console progress display
+    trap 'wv_display_stop' EXIT
+    wv_display_start "automated_coreos_deployment.service" \
+        "/mnt/conf/bin/wavelet_installer_display.sh" \
+        "/usr/local/bin/wavelet_installer_display.sh"
     configure_ignition
     # Finally, install to the detected permanent storage on this system:
     install_operatingSystem

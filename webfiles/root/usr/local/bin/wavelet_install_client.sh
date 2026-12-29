@@ -4,6 +4,40 @@
 #	Joining the domain
 #	Provisioning services, so that it can talk to etcd and the DC.
 
+wv_stage() {
+	# A watcher service will match these notices and update a progress bar on the display
+	local msg="WAVELET INSTALLER: $1${2:+ $2}"
+	echo "$msg"
+	if command -v systemd-cat >/dev/null 2>&1; then
+		printf '%s\n' "$msg" | systemd-cat -t wavelet-installer 2>/dev/null
+	fi
+	return 0
+}
+
+WV_DISPLAY_PID=""
+wv_display_start() {
+	# Starts the progress display
+	local unit="$1"; shift
+	local disp="" cand
+	for cand in "$@"; do
+		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+	done
+	if [[ -z "$disp" ]]; then
+		echo "	Progress display not available; continuing without it."
+		return 0
+	fi
+	local tty_dev="/dev/tty1"
+	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
+	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	WV_DISPLAY_PID=$!
+	disown "$WV_DISPLAY_PID" 2>/dev/null
+	echo "	Progress display started (unit: $unit)."
+}
+wv_display_stop() {
+	# Stops the progress display
+	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
+	return 0
+}
 
 check_resolved() {
     if systemctl is-active --quiet systemd-resolved; then
@@ -26,8 +60,6 @@ reconfigure_dns(){
 	systemctl enable systemd-resolved.service --now
 	resolvectl dns "$active_networkInterface" "$DC1_IP"
 	resolvectl domain "$active_networkInterface" "$DOMAIN"
-	# TODO - not necessary
-#	chmod +x "/etc/NetworkManager/dispatcher.d/20-ipa-dns-update"
 	echo "  	DNS Reconfigured.."
 }
 join_domain(){
@@ -133,6 +165,7 @@ request_otp(){
 			request_otp_phase2
 		else
 			echo "	FATAL: Recovery failed, no OTP received."
+			wv_stage 0xFE "Domain enrollment OTP never received"
 			exit 1
 		fi
 	else
@@ -162,6 +195,7 @@ request_otp_phase2(){
         	get "/ENROLL/REQUEST/$hostNameSys/OTP_RECOVER" --print-value-only)"
         if [[ -z "$output" ]]; then
         	echo "	Output recovery attempt failed.  There is an issue with the server preventing domain enrollment!"
+        	wv_stage 0xFE "Domain enrollment recovery failed"
         	exit 1
         fi
     fi
@@ -176,11 +210,13 @@ request_otp_phase2(){
 		# as it's an intermediate step, not a final installation state
 	else
 		echo "	Domain join failed, cannot continue with certificate requests"
+		wv_stage 0xFE "Domain join failed"
 		exit 1
 	fi
 }
 install_security_layer(){
 	# Joins the device to the FreeIPA domain and requests an 802.1x certificate
+	wv_stage 0x52 "Security layer & domain join"
 	nmcli con mod "$(nmcli -g NAME con show | head -1)" ipv4.dns "$DC1_IP" ipv4.dns-search "$DOMAIN"
 	# Import DC1 host entry to /etc/hosts
 	cat "$DC1_IP $DC1_HOSTNAME" >> "/etc/hosts"
@@ -211,6 +247,7 @@ install_security_layer(){
 		--after-command="setfacl -m u:wavelet:r /etc/pki/tls/certs/eaptls-client-${clientHostName}.crt && setfacl -m u:wavelet:r /etc/pki/tls/private/eaptls-client-${clientHostName}.key"
 }
 configure_firewall(){
+    wv_stage 0x53 "Configuring firewall"
     # Configures NFT for kernel-native filtering
     # Note this is the client/encoder. It can serve UltraGrid, RTSP, and NDI traffic,
     # but it does not host backend services (etcd, FreeIPA, RADSEC). Those are only on the main server.
@@ -384,6 +421,11 @@ mkdir -p "/var/home/wavelet/setup"
 
 exec > "/var/home/wavelet/logs/install_client.log" 2>&1
 
+# Console progress display
+wv_display_start "wavelet_install_client.service" "/usr/local/bin/wavelet_installer_display.sh"
+trap 'wv_display_stop' EXIT
+wv_stage 0x51 "Preparing client configuration"
+
 # generate proper RC files for root/wavelet-root which gives us aliases and powerline
 cd /root || return; rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
 cd /var/home/wavelet-root || return; rm .bashrc .bash_profile; cp /etc/skel/{.bashrc,.bash_profile} .
@@ -462,6 +504,7 @@ echo "	Extracted AppImage contents available in /usr/local/bin/ultragrid/squashf
 # Disable self so we don't run again on the next boot.
 systemctl set-default graphical.target
 echo "CLIENT_INSTALL_COMPLETE=1" >> "/etc/wavelet.conf"
+wv_stage 0x54 "Generating services"
 generate_wavelet_userspace_services
 systemctl --user -M wavelet@ daemon-reload
 
@@ -511,6 +554,7 @@ EOF
 systemctl daemon-reload
 systemctl enable --now var-wavelet_ramfs.mount wavelet_copyfiles.service
 
+wv_stage 0x55 "Optimizing latency"
 optimize_latency "$active_networkInterface"
 if [[ "${USE_BOOTC:-0}" != "1" ]]; then
 	# bootc-era: initramfs is baked into the overlay image
@@ -528,7 +572,11 @@ echo "	Client setup steps completed, moving to start user setup steps.."
 usermod -a -G render wavelet; usermod -a -G video wavelet
 usermod -a -G render wavelet-present; usermod -a -G video wavelet-present
 # Ensure we disable this service so that it does not execute again on next reboot
+wv_stage 0x56 "Finalizing"
 systemctl disable wavelet_install_client.service
 rm -rf /etc/systemd/system/wavelet_install_client.service
 # Manually restart console to launch userspace build process
+# Show the completion frame on the console briefly before the terminal switches under it.
+wv_stage 0xFF "Installation complete"
+sleep 4
 systemctl restart kmsconvt@tty1

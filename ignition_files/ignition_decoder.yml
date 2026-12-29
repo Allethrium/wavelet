@@ -102,6 +102,12 @@ storage:
       overwrite: true
       contents:
         source: https://svr.wavelet.allethrium:8443/ignition/wavelet_install_packages.sh
+    # Console install progress display - tails wavelet-installer journald markers
+    - path: /usr/local/bin/wavelet_installer_display.sh
+      mode: 0755
+      overwrite: true
+      contents:
+        source: https://svr.wavelet.allethrium:8443/ignition/wavelet_installer_display.sh
     # Wavelet modules
     - path: /var/wavelet_files.tar.gz
       mode: 0644

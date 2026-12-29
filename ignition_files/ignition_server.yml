@@ -94,6 +94,11 @@ storage:
       mode: 0755
       contents:
         local: wavelet_install_packages.sh
+    # Console install progress display - tails wavelet-installer journald markers
+    - path: /usr/local/bin/wavelet_installer_display.sh
+      mode: 0755
+      contents:
+        local: wavelet_installer_display.sh
     # UltraGrid executable - track latest stable release where possible
     - path: /usr/local/bin/UltraGrid.AppImage
       mode: 0755

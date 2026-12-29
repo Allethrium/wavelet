@@ -8,6 +8,40 @@ if [[ -f "/etc/wavelet.conf" ]]; then
     source "/etc/wavelet.conf"
 fi
 
+wv_stage() {
+	local msg="WAVELET INSTALLER: $1${2:+ $2}"
+	echo "$msg"
+	if command -v systemd-cat >/dev/null 2>&1; then
+		printf '%s\n' "$msg" | systemd-cat -t wavelet-installer 2>/dev/null
+	fi
+	return 0
+}
+
+WV_DISPLAY_PID=""
+wv_display_start() {
+	# Starts the progress display
+	local unit="$1"; shift
+	local disp="" cand
+	for cand in "$@"; do
+		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+	done
+	if [[ -z "$disp" ]]; then
+		echo "	Progress display not available; continuing without it."
+		return 0
+	fi
+	local tty_dev="/dev/tty1"
+	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
+	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	WV_DISPLAY_PID=$!
+	disown "$WV_DISPLAY_PID" 2>/dev/null
+	echo "	Progress display started (unit: $unit)."
+}
+wv_display_stop() {
+	# Stops the progress display
+	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
+	return 0
+}
+
 install_ug_depends(){
 	# This is lifted from the UltraGrid project with a couple of tweaks for CoreOS/my purposes
 	# Needs to run as root after the second reboot, since it requires some of the coreos overlay features to be available.
@@ -730,12 +764,18 @@ if vim --help >/dev/null 2>&1; then
 	echo "	Packages are available, Container overlay succeeded, continuing to install dependencies.."
 else
 	echo "	Required packages are not available, installation has failed!  Please see logs/installer.log to troubleshoot."
+	wv_stage 0xFE "Service layer packages missing"
 	exit 1
 fi
 
 if [[ "$PXE_COMPLETE" == 1 ]]; then
 	exit 0
 fi
+
+# Console progress display
+wv_display_start "wavelet_install_services.service" "/usr/local/bin/wavelet_installer_display.sh"
+trap 'wv_display_stop' EXIT
+wv_stage 0x21 "Preparing service configuration"
 
 # Enable entropy daemon for quicker CA generation during hardening
 # Haveged is installed in the client layer, so is available on all wavelet devices.
@@ -774,10 +814,12 @@ chown -R wavelet-root:wavelet-root "/var/home/wavelet-root/"
 	mkdir -p "/var/home/wavelet/pxe" && cd "/var/home/wavelet/pxe" || exit 1
 	mkdir -p "/var/lib/tftpboot"
 	chmod +x {/var/home/wavelet/pxe,/var/home/wavelet/http,/var/home/wavelet/http/pxe}
+	wv_stage 0x22 "Building PXE boot infrastructure"
 	if ! generate_tftpboot; then
 		echo "	ERR: TFTPboot generation failed, aborting PXE infrastructure setup."
 		exit 1
 	fi
+	wv_stage 0x23 "Generating CoreOS client image"
 	if ! generate_coreos_image; then
 		echo "	ERR: CoreOS image generation failed, aborting PXE infrastructure setup."
 		exit 1
@@ -813,6 +855,7 @@ PXE_SUBPID=$!
 
 HARDENING_SUBPID=0
 (
+	wv_stage 0x24 "Installing security layer"
 	# TODO - this is critical and doesn't currently work.  why?
 	if [[ ! -f "/var/unattend.flag" ]]; then echo "	Waiting for network isolation confirmation on console (logs in: /var/roothome/logs/isolation_prompt.log).."
 		if ! wavelet_isolation_prompt; then
@@ -874,6 +917,7 @@ wait $PXE_SUBPID
 PXE_EXIT_STATUS=$?
 if [[ "$PXE_EXIT_STATUS" -ne 0 ]]; then
 	echo "	ERR: PXE infrastructure setup subshell failed with exit status $PXE_EXIT_STATUS!"
+	wv_stage 0xFE "PXE infrastructure setup failed"
 	exit 1
 fi
 
@@ -883,10 +927,12 @@ if [[ "$HARDENING_SUBPID" -gt 0 ]]; then
 	HARDENING_EXIT_STATUS="$?"
 	if [[ $HARDENING_EXIT_STATUS -ne 0 ]]; then
 		echo "	ERR: DC provisioning subshell failed with exit status $HARDENING_EXIT_STATUS!"
+		wv_stage 0xFE "Security layer provisioning failed"
 		exit 1
 	fi
 fi
 
+wv_stage 0x25 "Completing service configuration"
 echo "	Regenerating decoder ignition files and keys.."
 generate_decoder_ignition
 
@@ -1000,4 +1046,7 @@ sed -i '/^After=wavelet_installer.service$/d' /etc/systemd/system/kmsconvt@tty1.
 systemctl enable kmsconvt@tty1.service
 
 # Restart kmsconvt@tty1 to reload UI and start userland build process, which will run under the WAVELET user
+# Show the completion frame on the console briefly before the terminal switches under it.
+wv_stage 0xFF "Installation complete"
+sleep 4
 systemctl restart kmsconvt@tty1

@@ -88,6 +88,11 @@ storage:
       mode: 0755
       contents:
         local: wavelet_install_packages.sh
+    # Console install progress display - tails wavelet-installer journald markers
+    - path: /usr/local/bin/wavelet_installer_display.sh
+      mode: 0755
+      contents:
+        local: wavelet_installer_display.sh
     # MOK for deployment-signed kernel modules.
     - path: /var/lib/blackmagic/MOK.der
       mode: 0644

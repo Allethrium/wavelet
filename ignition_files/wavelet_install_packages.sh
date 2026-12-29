@@ -10,6 +10,40 @@ RED="\033[0;31m"
 GREEN="\033[0;32m"
 NC="\033[0m"
 
+wv_stage() {
+	local msg="WAVELET INSTALLER: $1${2:+ $2}"
+	echo "$msg"
+	if command -v systemd-cat >/dev/null 2>&1; then
+		printf '%s\n' "$msg" | systemd-cat -t wavelet-installer 2>/dev/null
+	fi
+	return 0
+}
+
+WV_DISPLAY_PID=""
+wv_display_start() {
+	# Starts the progress display
+	local unit="$1"; shift
+	local disp="" cand
+	for cand in "$@"; do
+		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+	done
+	if [[ -z "$disp" ]]; then
+		echo "	Progress display not available; continuing without it."
+		return 0
+	fi
+	local tty_dev="/dev/tty1"
+	[[ -e "$tty_dev" ]] || tty_dev="/dev/console"
+	setsid "$disp" --unit "$unit" </dev/null >"$tty_dev" 2>&1 &
+	WV_DISPLAY_PID=$!
+	disown "$WV_DISPLAY_PID" 2>/dev/null
+	echo "	Progress display started (unit: $unit)."
+}
+wv_display_stop() {
+	# Stops the progress display
+	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
+	return 0
+}
+
 detect_self(){
 	# This might be of use if we need some custom kernels or decide to start building addition ostree overlays
 	# platform=$(dmidecode | grep "Manufacturer" | cut -d ':' -f 2 | head -n 1)
@@ -76,6 +110,7 @@ set_ethernet_mtu(){
 
 prepare_host(){
 	# Shared first-boot preparation$1 = wavelet tarball name, $2 = wavelet_keys csv.
+	wv_stage 0x11 "Preparing host"
 	# Set timezone correctly for locale
 	echo "Setting timezone to appropriate locale."
 	echo "Please ensure other devices (switch, AP, network video sources) are correctly set to either use NTP for the server."
@@ -199,6 +234,7 @@ full_iso_install(){
 		echo "Running with args: $1, $2"
 		mkdir -p /var/log/wavelet
 		echo "===== full_iso_install START $(date -Is) host=$(hostname) DEVELOPER_MODE=${DEVELOPER_MODE:-unset} USE_BOOTC=${USE_BOOTC:-unset} ====="
+		wv_stage 0x10 "Loading offline media"
 		local FULL_ISO_MEDIA="/mnt/wavelet-offline"
 		if ! stage_full_iso_media "$FULL_ISO_MEDIA"; then
 			return 1
@@ -330,6 +366,7 @@ provision_server(){
 	# RPM Ostree and container infra setup
 	# We will check for an external registry first, and build local images only if it does not exist.
 	echo "OCI Container image setup"
+	wv_stage 0x13 "Checking container registry"
 	# First we check and generate our registry value
 	if ! check_registry; then
 		echo "	ERROR: check_registry failed!"
@@ -341,12 +378,14 @@ provision_server(){
 		return 1
 	fi
 	echo "	setup_registry_quadlet complete."
+	wv_stage 0x14 "Pulling container images"
 	if ! pull_registry_images; then
 		echo "	ERROR: pull_registry_images failed!"
 		return 1
 	fi
 	echo "	pull_registry_images complete."
 	# Pull these images in serial as they are heavy (FULL ISO: verify local copy)
+	wv_stage 0x15 "Installing overlay image"
 	if ! install_overlay_image; then
 		echo "	ERROR: overlay image installation failed!"
 		return 1
@@ -394,6 +433,7 @@ provision_server(){
 	else
 		echo "	No nameserver karg present (or bootc), skipping karg cleanup."
 	fi
+	wv_stage 0x16 "Applying system layer"
 	if ! rpm_overlay_install_server; then
 		echo "	ERROR: rpm_overlay_install_server failed!"
 		return 1
@@ -406,6 +446,7 @@ provision_server(){
 		return 1
 	fi
 
+	wv_stage 0x17 "Finalizing server files"
 	# Copy wavelet_files to the webserver and generate the expected sha512 hash value.
 	# Determine tarball filename from git branch
 	# Destination is always wavelet_files.tar.gz
@@ -417,6 +458,10 @@ provision_server(){
 	if ! cp "/usr/local/bin/wavelet_install_packages.sh" "/var/home/wavelet/http/ignition/"; then
 		echo "	ERROR: failed to copy wavelet_install_packages.sh to webserver directory!"
 		return 1
+	fi
+	# Decoder ignitions pull this from the webserver alongside the installer script.
+	if ! cp "/usr/local/bin/wavelet_installer_display.sh" "/var/home/wavelet/http/ignition/"; then
+		echo "	WARNING: failed to copy wavelet_installer_display.sh to webserver directory!"
 	fi
 	waveletFiles_sha512="$(sha512sum <"/var/home/wavelet/http/ignition/wavelet_files.tar.gz" | cut -d ' ' -f 1)"
 	echo "	wavelet_files.tar.gz sha512: $waveletFiles_sha512"
@@ -438,6 +483,7 @@ provision_server(){
 event_server(){
 	if ! provision_server; then
 		echo "ERROR: server provisioning failed!"
+		wv_stage 0xFE "Server provisioning failed"
 		exit 1
 	fi
 #	# ── DIAGNOSTICS: final state check before reboot ──
@@ -450,6 +496,7 @@ event_server(){
 #	echo "=== END PRE-REBOOT DIAGNOSTICS ==="
 #	sync
 #	echo "Installation completed, restarting server.."
+	wv_stage 0xFF "Installation complete - configuring services next boot"
 	systemctl reboot
 }
 
@@ -982,6 +1029,7 @@ rpm_overlay_install_server(){
 rpm_overlay_install_client(){
 	# Pulls the client overlay and installs it.  For obvious reasons, client only.
 	oci_registry="$SVR_IP:5000"
+	wv_stage 0x41 "Locating install server"
 	echo "Installing via container and applying as ostree overlay.."
 	until ping -c 1 "$SVR_HOSTNAME"; do
 		sleep .1
@@ -999,6 +1047,7 @@ rpm_overlay_install_client(){
 	chmod 0644 "/etc/containers/certs.d/$SVR_HOSTNAME:5000/ca.crt"
 	# ENABLE_BLACKMAGIC=1 selects the DeckLink layer over the base client overlay.
 	local client_image="coreos_overlay_client${OVERLAY_SUFFIX}${DECKLINK_SUFFIX}"
+	wv_stage 0x42 "Installing client system layer"
 	echo "	Pulling from $REGISTRY/$client_image"
 	local switch_ok=0
 	if [[ "${USE_BOOTC:-0}" == "1" ]]; then
@@ -1010,6 +1059,7 @@ rpm_overlay_install_client(){
 	fi
 	if (( ! switch_ok )); then
 		echo "	ERROR: overlay switch to $client_image failed!"
+		wv_stage 0xFE "Client overlay switch failed"
 		if [[ -n "$DECKLINK_SUFFIX" ]]; then
 			echo "	ENABLE_BLACKMAGIC=1 is set but the server registry does not appear to"
 			echo "	serve $client_image.  Verify build_registry.sh ran with"
@@ -1038,14 +1088,17 @@ rpm_overlay_install_client(){
 	systemctl daemon-reload
 	systemctl enable wavelet_install_client.service
 	# Final step in the FIRST boot.
+	wv_stage 0x43 "Finalizing client first boot"
 	# remember to reset permissions or we get root logfiles
 	chown wavelet:wavelet -R "/var/home/wavelet"
 	# We need to now reboot so our OCI layer becomes active
+	wv_stage 0xFF "Client layer applied - client setup next boot"
 	systemctl reboot
 }
 
 install_packages(){
 	# Decompresses wavelet .tar.gz to appropriate dirs
+	wv_stage 0x12 "Extracting wavelet packages"
 	# Arg is always the name of the wavelet archive, set from ignition systemd declaration
 	echo -e "Installing packages and additional files.."
 	/usr/bin/mkdir -p /var/wavelet_root
@@ -1365,12 +1418,17 @@ if [[ "${ENABLE_BLACKMAGIC:-0}" == "1" ]]; then
 	echo "	ENABLE_BLACKMAGIC=1 - DeckLink overlay layer enabled."
 fi
 
+# Console progress display
+wv_display_start "wavelet_installer.service" "/usr/local/bin/wavelet_installer_display.sh"
+trap 'wv_display_stop' EXIT
+
 # FULL ISO MODE: all provisioning data lives on the install USB's
 # "wavelet-offline" partition.
 if [[ "${DEPLOYMENT_MODE:-0}" == "FULL" ]] && [[ $(hostname) == *"svr"* ]]; then
 	echo "	running offline install path.."
 	if ! full_iso_install "$1" "$2"; then
 		echo "	FULL install failed!  See /var/home/wavelet/logs/offline_install.log"
+		wv_stage 0xFE "Offline install failed"
 		exit 1
 	fi
 	echo "	FULL install complete."
@@ -1384,6 +1442,7 @@ registry="${DEPLOYMENT_REGISTRY:-${REGISTRY}}"
 
 if ! prepare_host "$1" "$2"; then
 	echo "ERROR: prepare_host failed!"
+	wv_stage 0xFE "Host preparation failed"
 	exit 1
 fi
 
