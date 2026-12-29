@@ -134,6 +134,15 @@ DONE=0
 SEEN_ANY=0
 START_TS=$(date +%s)
 FRAME=0
+FRAME_COLS=()
+DISP_COLS=80
+DISP_ROWS=24
+exec 3>&1
+sz="$(stty size <&3 2>/dev/null)"
+if [[ "${sz%% *}" =~ ^[0-9]+$ && "${sz##* }" =~ ^[0-9]+$ ]]; then
+	DISP_ROWS="${sz%% *}"
+	DISP_COLS="${sz##* }"
+fi
 
 global_pct() {
 	# Integer percent of the *entire* install (across all boot phases).
@@ -141,7 +150,7 @@ global_pct() {
 		'BEGIN { printf "%d", ((p + i/t) / ps) * 100 }'
 }
 
-draw_bar() {
+bar_line() {
 	local pct filled bar i
 	pct=$(global_pct)
 	(( pct > 100 )) && pct=100
@@ -151,37 +160,107 @@ draw_bar() {
 		if (( i < filled )); then bar+="█"; else bar+="░"; fi
 	done
 	local elapsed=$(( $(date +%s) - START_TS ))
-	printf ' [%s] %3d%%  (%02d:%02d)\n' "$bar" "$pct" $(( elapsed / 60 )) $(( elapsed % 60 ))
+	printf ' [%s] %3d%%  (%02d:%02d)' "$bar" "$pct" $(( elapsed / 60 )) $(( elapsed % 60 ))
 }
 
 spinner() { printf '%s' "${FRAMES[FRAME % ${#FRAMES[@]}]}"; }
 
+# Emits the frame centered in the terminal.  Lines are plain text; colour is
+# carried separately in FRAME_COLS so the width maths stays honest.
+emit_frame() {
+	local -a L=("$@")
+	local n w=0 pad top i col
+	for n in "${L[@]}"; do
+		(( ${#n} > w )) && w=${#n}
+	done
+	(( w > DISP_COLS - 4 )) && w=$(( DISP_COLS - 4 ))
+	pad=$(( (DISP_COLS - w) / 2 ))
+	(( pad < 0 )) && pad=0
+	top=$(( (DISP_ROWS - ${#L[@]}) / 2 ))
+	(( top < 0 )) && top=0
+	printf '\033[2J\033[H'
+	for (( i = 0; i < top; i++ )); do printf '\n'; done
+	for i in "${!L[@]}"; do
+		col=""
+		case "${FRAME_COLS[$i]:-}" in
+			R) col="$RED";;
+			G) col="$GREEN";;
+			Y) col="$YELLOW";;
+		esac
+		printf '%*s%s%s\033[K\n' "$pad" '' "$col" "${L[$i]}"
+		[[ -n "$col" ]] && printf '%s' "$NC"
+	done
+}
+
+stopped_frame() {
+	local -a L=()
+	FRAME_COLS=()
+	L+=("$TITLE")
+	FRAME_COLS+=("")
+	L+=("")
+	FRAME_COLS+=("")
+	L+=("$1")
+	FRAME_COLS+=("Y")
+	L+=("")
+	FRAME_COLS+=("")
+	L+=("$(bar_line)")
+	FRAME_COLS+=("")
+	emit_frame "${L[@]}"
+}
+
 draw() {
 	local role_title empty_bar
+	local -a L=()
+	FRAME_COLS=()
 	if [[ "$ROLE" == "decoder" ]]; then role_title="DECODER"; else role_title="SERVER"; fi
-	printf '\033[2J\033[H'
-	printf ' WAVELET INSTALLER — %s\n' "$role_title"
+	L+=("WAVELET INSTALLER — ${role_title}")
+	FRAME_COLS+=("")
+	L+=("")
+	FRAME_COLS+=("")
 	if (( ! SEEN_ANY )); then
-		empty_bar="$(printf '░%.0s' $(seq 1 $BAR_WIDTH))"
-		printf ' Waiting for installer...\n\n %s\n\n [%s]   ---%%\n' \
-			"$(spinner)" "$empty_bar"
+		empty_bar="$(printf '░%.0s' $(seq 1 "$BAR_WIDTH"))"
+		L+=("Waiting for installer...")
+		FRAME_COLS+=("")
+		L+=("")
+		FRAME_COLS+=("")
+		L+=(" [${empty_bar}]   ---%")
+		FRAME_COLS+=("")
+		emit_frame "${L[@]}"
 		return
 	fi
-	printf ' %s\n\n' "$TITLE"
+	L+=("$TITLE")
+	FRAME_COLS+=("")
+	L+=("")
+	FRAME_COLS+=("")
 	if (( FAILED )); then
-		printf ' %s %s [0xFE] %s%s\n\n' "$(spinner)" "$RED" "$FAILED_LABEL" "$NC"
-		draw_bar
-		printf '\n %sInstallation failed. See the installer logs for details.%s\n' "$RED" "$NC"
+		L+=("$(spinner) [0xFE] ${FAILED_LABEL}")
+		FRAME_COLS+=("R")
+		L+=("$(bar_line)")
+		FRAME_COLS+=("")
+		L+=("")
+		FRAME_COLS+=("")
+		L+=("Installation failed. See the installer logs for details.")
+		FRAME_COLS+=("R")
+		emit_frame "${L[@]}"
 		return
 	fi
 	if (( DONE )); then
-		printf ' %s %s [0xFF] %s%s\n\n' "$(spinner)" "$GREEN" "$LABEL" "$NC"
-		draw_bar
-		printf '\n %sInstallation complete.%s\n' "$GREEN" "$NC"
+		L+=("$(spinner) [0xFF] ${LABEL}")
+		FRAME_COLS+=("G")
+		L+=("$(bar_line)")
+		FRAME_COLS+=("")
+		L+=("")
+		FRAME_COLS+=("")
+		L+=("Installation complete.")
+		FRAME_COLS+=("G")
+		emit_frame "${L[@]}"
 		return
 	fi
-	printf ' %s [0x%s] %s\n\n' "$(spinner)" "${CODE#0x}" "$LABEL"
-	draw_bar
+	L+=("$(spinner) [0x${CODE#0x}] ${LABEL}")
+	FRAME_COLS+=("")
+	L+=("$(bar_line)")
+	FRAME_COLS+=("")
+	emit_frame "${L[@]}"
 }
 
 process_line() {
@@ -257,10 +336,7 @@ while true; do
 			draw
 			if (( FRAME % 4 == 0 )) && ! unit_active; then
 				if (( SEEN_ANY )); then
-					printf '\033[2J\033[H'
-					printf ' %s\n\n %sInstaller stopped without a completion marker.%s\n\n' \
-						"$TITLE" "$YELLOW" "$NC"
-					draw_bar
+					stopped_frame "Installer stopped without a completion marker."
 					cleanup 1
 				fi
 				cleanup 0
@@ -276,10 +352,7 @@ while true; do
 	# If the installer unit is still running, restart the tail, otherwise finish.
 	unit_active && continue
 	if (( SEEN_ANY )) && (( ! FAILED && ! DONE )); then
-		printf '\033[2J\033[H'
-		printf ' %s\n\n %sInstaller stream ended without a completion marker.%s\n\n' \
-			"$TITLE" "$YELLOW" "$NC"
-		draw_bar
+		stopped_frame "Installer stream ended without a completion marker."
 		cleanup 1
 	fi
 	cleanup 0

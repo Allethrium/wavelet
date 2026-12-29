@@ -10,6 +10,7 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+WV_ORIG_VT=""
 wv_mirror_tty1() {
 	# Mirror output to tty1 so the spinner VT stays clean.  Skipped if tee is absent.
 	[[ -w /dev/tty1 ]] || return 0
@@ -52,6 +53,7 @@ wv_display_start() {
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
 	sleep 1
+	WV_ORIG_VT="$(fgconsole 2>/dev/null)"
 	chvt "$vt" 2>/dev/null || echo "	Could not switch to tty$vt; display output is on /dev/tty$vt."
 	echo "	Progress display started on tty$vt (unit: $unit)."
 }
@@ -59,6 +61,11 @@ wv_display_stop() {
 	# Stop the progress display
 	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
 	WV_DISPLAY_PID=""
+	# Hand the console back to the VT holding the shell or rescue prompt.
+	if [[ -n "$WV_ORIG_VT" ]]; then
+		chvt "$WV_ORIG_VT" 2>/dev/null
+		WV_ORIG_VT=""
+	fi
 }
 
 # This script is a modification of that provided on:
@@ -186,9 +193,8 @@ efi_mixed_endian_guid(){
 }
 
 mount_conf(){
-    local conf_dir="/mnt/conf"
+    conf_dir="/mnt/conf"
     local conf_label="${CONF_PART_LABEL:-CONF}"
-    local conf_dev
     conf_dev="$(blkid -L "$conf_label" 2>/dev/null || true)"
     if [[ -z "$conf_dev" ]]; then
         conf_dev="$(lsblk -o name,label -lpn | awk -v l="$conf_label" '$2==l {print $1; exit}')"

@@ -15,6 +15,7 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+WV_ORIG_VT=""
 wv_pick_vt() {
 	# First VT that exists, is not the active one, and has no session on it.
 	local n active
@@ -50,6 +51,7 @@ wv_display_start() {
 	setsid /usr/bin/bash "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
+	WV_ORIG_VT="$(fgconsole 2>/dev/null)"
 	sleep 1
 	chvt "$vt" 2>/dev/null || echo "	Could not switch to tty$vt; display output is on /dev/tty$vt."
 	echo "	Progress display started on tty$vt (unit: $unit)."
@@ -57,6 +59,11 @@ wv_display_start() {
 wv_display_stop() {
 	# Stops the progress display
 	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
+	# Hand the console back to the VT holding the shell or rescue prompt.
+	if [[ -n "$WV_ORIG_VT" ]]; then
+		chvt "$WV_ORIG_VT" 2>/dev/null
+		WV_ORIG_VT=""
+	fi
 	return 0
 }
 
