@@ -40,7 +40,7 @@ wv_display_start() {
 	local unit="$1"; shift
 	local disp="" cand vt
 	for cand in "$@"; do
-		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+		if [[ -f "$cand" ]]; then disp="$cand"; break; fi
 	done
 	if [[ -z "$disp" ]]; then
 		echo "	Progress display not available; continuing without it."
@@ -50,7 +50,7 @@ wv_display_start() {
 		echo "	No free VT for the progress display; continuing without it."
 		return 0
 	fi
-	setsid "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
+	setsid /usr/bin/bash "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
 	sleep 1
@@ -522,10 +522,16 @@ generate_coreos_image() {
 		echo "  ERR: CoreOS files did not pull; PXE service would be non-functional. Aborting."
 		return 1
 	fi
-	cp /var/home/wavelet/config/automated_client_installer.yml ./
-	butane --pretty ./automated_client_installer.yml --output automated_installer.ign
-	cp ./automated_installer.ign /var/home/wavelet/http/ignition/automated_installer.ign
-	cp /usr/local/bin/wavelet_install_client.sh /var/home/wavelet/http/ignition
+	if ! cp /var/home/wavelet/config/automated_client_installer.yml ./; then
+		echo "  ERR: Could not stage automated_client_installer.yml; decoders cannot image. Aborting."
+		return 1
+	fi
+	if ! butane --pretty ./automated_client_installer.yml --output automated_installer.ign; then
+		echo "  ERR: Butane failed to transpile automated_client_installer.yml; decoders cannot image. Aborting."
+		return 1
+	fi
+	cp ./automated_installer.ign /var/home/wavelet/http/ignition/automated_installer.ign || return 1
+	cp /usr/local/bin/wavelet_install_client.sh /var/home/wavelet/http/ignition || return 1
 	# Customize for PXE boot automation
 	# Ref https://coreos.github.io/coreos-installer/customizing-install/
 	# DustyMabe to the rescue! https://dustymabe.com/2020/04/04/automating-a-custom-install-of-fedora-coreos/
@@ -979,10 +985,18 @@ fi
 
 wv_stage 0x25 "Completing service configuration"
 echo "	Regenerating decoder ignition files and keys.."
-generate_decoder_ignition
+if ! generate_decoder_ignition; then
+	wv_stage 0xFE "Decoder ignition generation failed"
+	echo "  ERR: Decoder ignition generation failed; clients could not image. Aborting."
+	exit 1
+fi
 
 # These two steps require the subshell processes to have completed
-cp "/etc/ipa/ca.crt" "/var/home/wavelet/http/ignition"
+cp "/etc/ipa/ca.crt" "/var/home/wavelet/http/ignition" || {
+	wv_stage 0xFE "Decoder ignition generation failed"
+	echo "  ERR: Could not stage ca.crt for decoders. Aborting."
+	exit 1
+}
 # MOK certificate, this serves the client machines during their provisioning process.
 if [[ -f "/var/lib/blackmagic/MOK.der" ]]; then
 	cp "/var/lib/blackmagic/MOK.der" "/var/home/wavelet/http/ignition/"
@@ -1111,7 +1125,7 @@ sed -i "s|https://localhost|https://$SVR_HOSTNAME|g" "/etc/firefox/policies/poli
 # FCOS45 moves the default terminal from getty/VT to kmscon, so the dropin lives under kmsconvt@tty1.service.d.
 
 # Note we do not daemon-reload here as we care about it getting picked up next boot for the first operational bootcycle.
-sed -i '/^Description=Wait for wavelet packages to install before starting autologin/Description=Login to account automatically/g' /etc/systemd/system/kmsconvt@tty1.service.d/autologin-core.conf
+sed -i 's/^Description=Wait for wavelet packages to install before starting autologin/Description=Login to account automatically/' /etc/systemd/system/kmsconvt@tty1.service.d/autologin-core.conf
 sed -i '/^After=wavelet_installer.service$/d' /etc/systemd/system/kmsconvt@tty1.service.d/autologin-core.conf
 # enable for next boot
 systemctl enable kmsconvt@tty1.service

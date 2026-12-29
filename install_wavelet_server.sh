@@ -249,7 +249,7 @@ populate_conf(){
 		echo -e "${RED}	mkfs.vfat failed for CONF partition. Aborting.${NC}"
 		return 1
 	fi
-	mmd -i "$conf_img" ::/bin
+	mmd -i "$conf_img" ::/bin || return 1
 	mcopy -i "$conf_img" -s "./ignition_files/ignition_server.yml" ::/ || return 1
 	mcopy -i "$conf_img" -s "./ignition_files/ignition_decoder.yml" ::/ || return 1
 	mcopy -i "$conf_img" -s "./ignition_files/automated_client_installer.yml" ::/ || return 1

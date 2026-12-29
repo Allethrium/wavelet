@@ -10,6 +10,12 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+wv_mirror_tty1() {
+	# Mirror output to tty1 so the spinner VT stays clean.  Skipped if tee is absent.
+	[[ -w /dev/tty1 ]] || return 0
+	command -v tee >/dev/null 2>&1 || return 0
+	exec > >(tee /dev/tty1) 2>&1
+}
 wv_pick_vt() {
 	# First VT that exists, is not the active one, and has no session on it.
 	local n active
@@ -32,7 +38,7 @@ wv_display_start() {
 	local unit="$1"; shift
 	local disp="" cand vt
 	for cand in "$@"; do
-		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+		if [[ -f "$cand" ]]; then disp="$cand"; break; fi
 	done
 	if [[ -z "$disp" ]]; then
 		echo "	Progress display not available; continuing without it."
@@ -42,7 +48,7 @@ wv_display_start() {
 		echo "	No free VT for the progress display; continuing without it."
 		return 0
 	fi
-	setsid "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
+	setsid /usr/bin/bash "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
 	sleep 1
@@ -619,6 +625,7 @@ test_tools(){
 main(){
     # Mount CONF first so the display can be launched before any stage marker is emitted.
     mount_conf
+    wv_mirror_tty1
     trap 'wv_display_stop' EXIT
     wv_display_start "automated_coreos_deployment.service" \
         "/mnt/conf/bin/wavelet_installer_display.sh" \

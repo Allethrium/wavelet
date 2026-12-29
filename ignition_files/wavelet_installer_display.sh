@@ -231,7 +231,14 @@ trap 'cleanup 0' INT TERM
 #####
 
 
-reader_args=(-f -q -o cat -t wavelet-installer)
+reader_args=(-b -f -q -o cat -t wavelet-installer)
+
+if ! command -v journalctl >/dev/null 2>&1; then
+	echo "journalctl unavailable; cannot render progress." >&2
+	exit 1
+fi
+# Feed the marker stream into the read loop below.
+exec < <(journalctl "${reader_args[@]}")
 
 while true; do
 	stream_eof=0

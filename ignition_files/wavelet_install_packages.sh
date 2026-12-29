@@ -42,7 +42,7 @@ wv_display_start() {
 	local unit="$1"; shift
 	local disp="" cand vt
 	for cand in "$@"; do
-		if [[ -x "$cand" ]]; then disp="$cand"; break; fi
+		if [[ -f "$cand" ]]; then disp="$cand"; break; fi
 	done
 	if [[ -z "$disp" ]]; then
 		echo "	Progress display not available; continuing without it."
@@ -52,7 +52,7 @@ wv_display_start() {
 		echo "	No free VT for the progress display; continuing without it."
 		return 0
 	fi
-	setsid "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
+	setsid /usr/bin/bash "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
 	sleep 1

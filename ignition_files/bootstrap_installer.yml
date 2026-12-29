@@ -27,7 +27,7 @@ systemd:
         [Service]
         RemainAfterExit=yes
         Type=oneshot
-        ExecStart=/usr/bin/bash -c 'set -o pipefail; /usr/local/bin/automated_coreos_deployment.sh "server" 2>&1 | /usr/bin/tee /dev/tty1'
+        ExecStart=/usr/local/bin/automated_coreos_deployment.sh "server"
         StandardOutput=journal
         StandardError=journal
         
