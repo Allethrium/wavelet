@@ -227,15 +227,33 @@ configure_ignition(){
     	bin/wavelet_install_packages.sh
 		bin/wavelet_installer_display.sh
 	)
+	local required_conf_files=(
+		ignition_server.yml
+		ignition_decoder.yml
+		automated_client_installer.yml
+		MOK.der
+	)
+	[[ "${DEPLOYMENT_MODE:-}" == "FULL" ]] && required_conf_files+=(server_full.yml)
+	local missing=() f
+	for f in "${required_conf_files[@]}"; do
+		[[ -f "/mnt/conf/$f" ]] || missing+=("/mnt/conf/$f")
+	done
+	for f in "${bin_files[@]}"; do
+		[[ -f "/mnt/conf/$f" ]] || missing+=("/mnt/conf/$f")
+	done
+	if [[ ${#missing[@]} -gt 0 ]]; then
+		echo -e "${RED}	ERROR: CONF partition is missing required file(s):${NC}" >&2
+		printf '		%s\n' "${missing[@]}" >&2
+		echo -e "${RED}	Regenerate the install media, or copy them onto CONF.${NC}" >&2
+		exit 1
+	fi
 	for f in "${conf_files[@]}"; do
 		if [[ -f "/mnt/conf/$f" ]]; then
 			cp "/mnt/conf/$f" "$scratchDir/$f"
 		fi
 	done
 	for f in "${bin_files[@]}"; do
-		if [[ -f "/mnt/conf/$f" ]]; then
-			cp "/mnt/conf/$f" "$scratchDir/${f#bin/*}"
-		fi
+		cp "/mnt/conf/$f" "$scratchDir/${f#bin/*}"
 	done
 	# Copy automated_coreos_deployment.sh to the scratchdir
 	cp "/usr/local/bin/automated_coreos_deployment.sh" "$scratchDir/automated_coreos_deployment.sh"

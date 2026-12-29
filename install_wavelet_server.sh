@@ -239,41 +239,75 @@ cleanup(){
 trap cleanup EXIT
 
 populate_conf(){
-	# Create the 64MiB FAT32 CONF partition image (Microsoft basic data, so
-	# Windows treats it as an ordinary, editable data partition).
+	# Create the 64MiB FAT32 CONF partition image
+	# Microsoft basic data, so windows treats it as an ordinary partition.
 	local conf_img="$1"
 	rm -f "$conf_img"
-	if ! mkfs.vfat -F 32 -n CONF -C "$conf_img" 65536 2>&1 | tail -n 3; then
+	local mkfs_out
+	if ! mkfs_out="$(mkfs.vfat -F 32 -n CONF -C "$conf_img" 65536 2>&1)"; then
+		printf '%s\n' "$mkfs_out" | tail -n 3 >&2
 		echo -e "${RED}	mkfs.vfat failed for CONF partition. Aborting.${NC}"
 		return 1
 	fi
 	mmd -i "$conf_img" ::/bin
-	mcopy -i "$conf_img" -s "./ignition_files/ignition_server.yml" ::/
-	mcopy -i "$conf_img" -s "./ignition_files/ignition_decoder.yml" ::/
-	mcopy -i "$conf_img" -s "./ignition_files/automated_client_installer.yml" ::/
-	mcopy -i "$conf_img" -s "./ignition_files/wavelet_install_packages.sh" ::/bin/
+	mcopy -i "$conf_img" -s "./ignition_files/ignition_server.yml" ::/ || return 1
+	mcopy -i "$conf_img" -s "./ignition_files/ignition_decoder.yml" ::/ || return 1
+	mcopy -i "$conf_img" -s "./ignition_files/automated_client_installer.yml" ::/ || return 1
+	mcopy -i "$conf_img" -s "./ignition_files/wavelet_install_packages.sh" ::/bin/ || return 1
+	# The console progress display is injected by ignition in every mode
+	mcopy -i "$conf_img" -s "./ignition_files/wavelet_installer_display.sh" ::/bin/ || return 1
 	# Copies in the transpiled coreos installer from earlier
-	mcopy -i "$conf_img" -s "./ignition_files/installer.ign" ::/bin/
-	mcopy -i "$conf_img" -s "/usr/bin/butane" ::/bin/
-	mcopy -i "$conf_img" -s "/usr/bin/mkpasswd" ::/bin/
+	mcopy -i "$conf_img" -s "./ignition_files/installer.ign" ::/bin/ || return 1
+	mcopy -i "$conf_img" -s "/usr/bin/butane" ::/bin/ || return 1
+	mcopy -i "$conf_img" -s "/usr/bin/mkpasswd" ::/bin/ || return 1
 	if [[ "$DEPLOYMENT_MODE" == "FULL" ]]; then
-		mcopy -i "$conf_img" -s "./ignition_files/server_full.yml" ::/
+		mcopy -i "$conf_img" -s "./ignition_files/server_full.yml" ::/ || return 1
 	fi
 	if [[ -f "$configFile" ]]; then
-		mcopy -i "$conf_img" -s "$configFile" ::/
+		mcopy -i "$conf_img" -s "$configFile" ::/ || return 1
 	else
 		echo "	No .conf file provided; place one on the CONF partition before install."
 	fi
-	# The CA must be in CONF
 	if [[ -f "$CAcert" ]]; then
-		mcopy -i "$conf_img" -s "$CAcert" ::/
+		mcopy -i "$conf_img" -s "$CAcert" ::/ || return 1
+	elif [[ "$DEPLOYMENT_MODE" == "LAN" ]]; then
+		echo -e "${RED}	CA certificate not found at ${CAcert}; LAN mode cannot deploy without it.${NC}" >&2
+		return 1
+	else
+		echo -e "${RED}	CA certificate not found at ${CAcert}; continuing without one.${NC}"
 	fi
 	# Generate MOK for this deployment only as we are in standalone mode
 	if [[ -f "$MOKder" ]]; then
-		mcopy -i "$conf_img" -s "$MOKder" ::/
+		mcopy -i "$conf_img" -s "$MOKder" ::/ || return 1
 		if [[ "$DEPLOYMENT_MODE" == "STANDALONE" && -f "$MOKpriv" ]]; then
-			mcopy -i "$conf_img" -s "$MOKpriv" ::/
+			mcopy -i "$conf_img" -s "$MOKpriv" ::/ || return 1
 		fi
+	else
+		echo -e "${RED}	MOK.der not found at ${MOKder}; automated_coreos_deployment.sh requires it on CONF.${NC}"
+		return 1
+	fi
+	# Verify the CONF tree is complete
+	local required_conf=(
+		ignition_server.yml
+		ignition_decoder.yml
+		automated_client_installer.yml
+		bin/wavelet_install_packages.sh
+		bin/wavelet_installer_display.sh
+		bin/butane
+		bin/mkpasswd
+		MOK.der
+	)
+	[[ "$DEPLOYMENT_MODE" == "FULL" ]] && required_conf+=(server_full.yml)
+	local missing_conf=() req
+	for req in "${required_conf[@]}"; do
+		if ! mdir -i "$conf_img" "::/${req%/*}" 2>/dev/null | grep -qiF "${req##*/}"; then
+			missing_conf+=("$req")
+		fi
+	done
+	if [[ ${#missing_conf[@]} -gt 0 ]]; then
+		echo -e "${RED}	CONF partition is incomplete; missing:${NC}" >&2
+		printf '		%s\n' "${missing_conf[@]}" >&2
+		return 1
 	fi
 	return 0
 }
