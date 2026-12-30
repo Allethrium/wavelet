@@ -22,6 +22,11 @@ CVD_FRESH_HOURS="${CVD_FRESH_HOURS:-24}"
 # Set FORCE_CVD_UPDATE=1 to bypass the freshness check entirely.
 FORCE_CVD_UPDATE="${FORCE_CVD_UPDATE:-0}"
 
+# DeckLink RPM build freshness (default 6 months)
+DECKLINK_FRESH_HOURS="${DECKLINK_FRESH_HOURS:-4320}"
+# Set FORCE_DECKLINK_BUILD=1 to bypass the freshness check entirely.
+FORCE_DECKLINK_BUILD="${FORCE_DECKLINK_BUILD:-0}"
+
 ETCD_SOURCE="quay.io/coreos/etcd:v3.7.2"
 
 fatal_container_error(){
@@ -60,7 +65,7 @@ export_container_image(){
     # Stamp a push-time epoch into the image annotations for freshness checks
     if podman image exists "localhost/$imageTarget"; then
         buildah config --annotation "wavelet.pushed=$(date +%s)" "localhost/$imageTarget" 2>/dev/null || \
-            echo "	(note: could not stamp push-time annotation)"
+            echo "		(note: could not stamp push-time annotation)"
     fi
     # Tag and push
     if podman tag "localhost/$imageTarget" "$registry_addr/$imageTarget:latest"; then
@@ -719,9 +724,9 @@ generate_mok_cert(){
     local mok_dir="$HOME/.config/var/ssl/mok"
     mkdir -p "$mok_dir" "$HOME/.config/var/www"
     if [[ -f "$mok_dir/MOK.der" ]]; then
-        echo -e "${GREEN}Reusing existing MOK: $mok_dir/MOK.der${NC}"
+        echo -e "${GREEN}	Reusing existing MOK: $mok_dir/MOK.der${NC}"
     else
-        echo -e "${GREEN}Generating MOK certificate...${NC}"
+        echo -e "${GREEN}	Generating MOK certificate...${NC}"
         # codeSigning plus the module-signing OID, per lkml.org/lkml/2015/8/26/741
         cat > "$mok_dir/openssl.cnf" <<'EOF'
 [ req ]
@@ -856,6 +861,38 @@ build_desktopvideo_rpm(){
     local output_dir="$HOME/.config/var/www/rpms"
     local image_name="desktopvideo-builder"
     local containerfile="Containerfile.build-desktopvideo"
+    local force_rebuild="$FORCE_DECKLINK_BUILD"
+    local fresh_hours="$DECKLINK_FRESH_HOURS"
+    local vendor_dir="$cf_dir/vendor"
+    local vendor_tgz
+    vendor_tgz="$(ls "$vendor_dir"/Blackmagic_Desktop_Video_Linux_*.tar.tar 2>/dev/null | head -1)"
+    if [[ -z "$vendor_tgz" ]]; then
+        echo -e "${RED}	No Blackmagic tarball in $vendor_dir - skipping DeckLink layer.${NC}"
+        return 1
+    fi
+    # Check for both required RPMs
+    local kmod_rpm dv_rpm
+    kmod_rpm="$(ls "$output_dir"/kmod-decklink-*.rpm 2>/dev/null | head -1)"
+    dv_rpm="$(ls "$output_dir"/desktopvideo-userspace-*.rpm 2>/dev/null | head -1)"
+    if (( ! force_rebuild )) && [[ -f "$kmod_rpm" ]] && [[ -f "$dv_rpm" ]]; then
+        # Check age of the RPMs
+        local kmod_age dv_age oldest_age
+        kmod_age=$(( $(date +%s) - $(stat -c %Y "$kmod_rpm") ))
+        dv_age=$(( $(date +%s) - $(stat -c %Y "$dv_rpm") ))
+        oldest_age=$(( kmod_age > dv_age ? kmod_age : dv_age ))
+        local oldest_hours=$(( oldest_age / 3600 ))
+        if (( oldest_hours < fresh_hours )); then
+            echo -e "${GREEN}	DeckLink RPMs are fresh (${oldest_hours}h old, threshold ${fresh_hours}h) - skipping build.${NC}"
+            echo -e "	kmod: $(basename "$kmod_rpm")"
+            echo -e "	userspace: $(basename "$dv_rpm")"
+            
+            # Copy them to cf_dir/rpms so Containerfile.decklink can consume them
+            cp "$output_dir"/kmod-decklink-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
+            cp "$output_dir"/desktopvideo-userspace-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
+            return 0
+        fi
+        echo -e "${YELLOW}	DeckLink RPMs are stale (${oldest_hours}h old, threshold ${fresh_hours}h) - will rebuild.${NC}"
+    fi
     echo -e "\n${GREEN}Building Blackmagic Desktop Video RPMs...${NC}"
     mkdir -p "$output_dir"
     if ! podman build \
@@ -978,10 +1015,10 @@ test_podman_registry() {
 
 check_firewall_ports() {
     echo "	Firewall ports needed (run as root or use ufw/firewall-cmd as user):"
-    echo "  5000/tcp,udp - Registry"
-    echo "  8080/tcp     - HTTPD (http)"
-    echo "  8443/tcp     - HTTPD (https)"
-    echo "  5355/udp     - LLMNR/DNS-SD"
+    echo "  	5000/tcp,udp - Registry"
+    echo "  	8080/tcp     - HTTPD (http)"
+    echo "  	8443/tcp     - HTTPD (https)"
+    echo "  	5355/udp     - LLMNR/DNS-SD"
 }
 
 check_required_packages(){
@@ -1135,9 +1172,9 @@ if [[ -z "$USE_BOOTC" ]]; then
     fi
 fi
 if (( USE_BOOTC )); then
-    echo -e "${GREEN}FCOS ${FCOS_VERSION} (${FCOS_STREAM}) detected - using bootc Containerfiles.${NC}"
+    echo -e "${GREEN}	FCOS ${FCOS_VERSION} (${FCOS_STREAM}) detected - using bootc Containerfiles.${NC}"
 else
-    echo -e "FCOS ${FCOS_VERSION} (${FCOS_STREAM}) detected - using rpm-ostree Containerfiles.${NC}"
+    echo -e "	FCOS ${FCOS_VERSION} (${FCOS_STREAM}) detected - using rpm-ostree Containerfiles.${NC}"
 fi
 # Bootc overlays are labeled distinctly so both generations can coexist in
 # the registry (docs/UPDATE_TO_BOOTC.md).
@@ -1153,10 +1190,10 @@ ffmpeg_version="7.1.4"
 # Check if FFmpeg RPMs already exist to avoid needlessly rebuilding
 output_dir="$HOME/.config/var/www/rpms"
 
-echo "FCOS Version: $FCOS_VERSION"
-echo "ffmpeg version: $ffmpeg_version"
+echo "	FCOS Version: $FCOS_VERSION"
+echo "	ffmpeg version: $ffmpeg_version"
 if [[ -f "$output_dir/ffmpeg-$ffmpeg_version-1.fc$FCOS_VERSION.x86_64.rpm" ]] && [[ -f "$output_dir/ffmpeg-libs-$ffmpeg_version-1.fc$FCOS_VERSION.x86_64.rpm" ]]; then
-    echo -e "${GREEN}FFmpeg $ffmpeg_version RPMs already exist in $output_dir, skipping build.${NC}"
+    echo -e "${GREEN}	FFmpeg $ffmpeg_version RPMs already exist in $output_dir, skipping build.${NC}"
 else
     build_ffmpeg_rpm
 fi
