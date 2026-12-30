@@ -11,6 +11,69 @@ wv_stage() {
 
 WV_DISPLAY_PID=""
 WV_ORIG_VT=""
+# Set to 1 on the client
+WV_CLIENT=0
+# Optional --role passthrough for the progress display.
+WV_DISPLAY_ROLE=""
+
+# Install wallclock
+WV_T0="$(awk '/^btime /{print $2; exit}' /proc/stat 2>/dev/null)"
+[[ "$WV_T0" =~ ^[0-9]+$ ]] || WV_T0="$(date +%s)"
+WV_PERSIST_START="/var/roothome/.wavelet_install_start"
+
+wv_find_part_by_content() {
+	# $1 = install device, $2 = marker path
+	local dev="$1" marker="$2" p mpoint
+	for p in $(lsblk -rno name,type "$dev" 2>/dev/null | awk '$2=="part"{print $1}'); do
+		mpoint="$(mktemp -d)"
+		if mount -o ro "/dev/$p" "$mpoint" 2>/dev/null; then
+			if [[ -e "$mpoint/$marker" ]]; then
+				umount "$mpoint" 2>/dev/null
+				rmdir "$mpoint" 2>/dev/null
+				printf '%s' "$p"
+				return 0
+			fi
+			umount "$mpoint" 2>/dev/null
+		fi
+		rmdir "$mpoint" 2>/dev/null
+	done
+	return 1
+}
+
+wv_persist_install_start() {
+	# Persist the wall-clock counter
+	local root_part boot_part rootmnt bootmnt f
+	udevadm settle --timeout=30 >/dev/null 2>&1
+	partprobe "$install_device" >/dev/null 2>&1 || true
+	# Prefer the filesystem labels coreos-installer writes with a fallback
+	root_part="$(lsblk -no name,partlabel -lp "$install_device" 2>/dev/null | awk '$2=="root"{print $1; exit}')"
+	boot_part="$(lsblk -no name,partlabel -lp "$install_device" 2>/dev/null | awk '$2=="boot"{print $1; exit}')"
+	[[ -n "$root_part" ]] || root_part="$(wv_find_part_by_content "$install_device" "etc/os-release" || true)"
+	[[ -n "$boot_part" ]] || boot_part="$(wv_find_part_by_content "$install_device" "loader/entries" || true)"
+	rootmnt="$(mktemp -d)"; bootmnt="$(mktemp -d)"
+	if [[ -n "$root_part" ]] && mount -o rw "/dev/$root_part" "$rootmnt" 2>/dev/null; then
+		if printf 'WAVELET_INSTALL_START=%s\n' "$WV_T0" > "$rootmnt$WV_PERSIST_START"; then
+			echo "	Persisted install start time (T0=$WV_T0) to $WV_PERSIST_START."
+		else
+			echo "	WARNING: could not write $WV_PERSIST_START on the new rootfs." >&2
+		fi
+		umount "$rootmnt" 2>/dev/null
+	else
+		echo "	WARNING: root partition of $install_device not found; install start time not persisted." >&2
+	fi
+	if [[ -n "$boot_part" ]] && mount -o rw "/dev/$boot_part" "$bootmnt" 2>/dev/null; then
+		for f in "$bootmnt"/loader/entries/*.conf; do
+			[[ -f "$f" ]] || continue
+			grep -q "systemd.show_status" "$f" || \
+				sed -i -E 's/^(options .*)$/\1 systemd.show_status=0/' "$f"
+		done
+		umount "$bootmnt" 2>/dev/null
+	else
+		echo "	WARNING: /boot partition not found; systemd status line may flicker on later boots." >&2
+	fi
+	rmdir "$rootmnt" "$bootmnt" 2>/dev/null
+	return 0
+}
 wv_mirror_tty1() {
 	# Mirror output to tty1 so the spinner VT stays clean.  Skipped if tee is absent.
 	[[ -w /dev/tty1 ]] || return 0
@@ -49,7 +112,9 @@ wv_display_start() {
 		echo "	No free VT for the progress display; continuing without it."
 		return 0
 	fi
-	setsid /usr/bin/bash "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
+	local -a disp_extra=()
+	[[ -n "$WV_DISPLAY_ROLE" ]] && disp_extra=(--role "$WV_DISPLAY_ROLE")
+	setsid /usr/bin/bash "$disp" --unit "$unit" "${disp_extra[@]}" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
 	sleep 1
@@ -75,7 +140,11 @@ wv_display_stop() {
 # 11/2026 Update - we now handle the ignition customization pass here
 
 install_operatingSystem() {
-    wv_stage 0x04 "Locating target disk"
+    if (( WV_CLIENT )); then
+        wv_stage 0x41 "Preparing live installer"
+    else
+        wv_stage 0x04 "Locating target disk"
+    fi
     # Dynamically detect which device to install to.
     nvme=$(lsblk -o name -lpn | grep "/dev/nvme" | head -n 1)
     sata=$(lsblk -o name -lpn | grep "/dev/sd" | head -n 1)
@@ -96,15 +165,25 @@ install_operatingSystem() {
     fi
     echo -e "\nInstalling to $install_device"
     echo -e "IP address is: $(hostname -I)"
-    wv_stage 0x05 "Writing Wavelet to disk"
+    if (( WV_CLIENT )); then
+        wv_stage 0x42 "Writing Wavelet to disk"
+    else
+        wv_stage 0x05 "Writing Wavelet to disk"
+    fi
     if ! coreos-installer install --ignition="$ignition_file" "$install_device"; then
         echo -e "ERROR: coreos-installer failed! System will NOT reboot." >&2
         wv_stage 0xFE "coreos-installer failed"
         exit 1
     else
+        # Stamp the install-wide start time
+        wv_persist_install_start
         # Force the NEXT boot onto the installed disk so the machine cannot loop
         # back into PXE/USB after reboot.
-        wv_stage 0x06 "Configuring boot handoff"
+        if (( WV_CLIENT )); then
+            wv_stage 0x43 "Configuring boot handoff"
+        else
+            wv_stage 0x06 "Configuring boot handoff"
+        fi
         if ! set_efi_bootnext; then
             echo -e "${RED}
 	######################################################
@@ -707,6 +786,12 @@ for i in "$@"; do
 			client)
 				# For a normal client spinup, we are called with "client" arg, and run here.
 				ignition_file="/home/decoder.ign"
+				WV_CLIENT=1
+				WV_DISPLAY_ROLE="decoder"
+				trap 'wv_display_stop' EXIT
+				wv_display_start "automated_coreos_deployment.service" \
+					"/mnt/conf/bin/wavelet_installer_display.sh" \
+					"/usr/local/bin/wavelet_installer_display.sh"
 				install_operatingSystem
 				;;
 			*)

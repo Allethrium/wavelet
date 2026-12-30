@@ -30,6 +30,11 @@ storage:
       mode: 0640
       contents:
         source: https://svr.wavelet.allethrium:8443/ignition/decoder.ign
+    # Console progress display for client initial boot
+    - path: /usr/local/bin/wavelet_installer_display.sh
+      mode: 0755
+      contents:
+        source: https://svr.wavelet.allethrium:8443/ignition/wavelet_installer_display.sh
 # Configure SYSTEM systemd units
 systemd:
   units:

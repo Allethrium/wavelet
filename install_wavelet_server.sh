@@ -369,7 +369,7 @@ menuentry "Wavelet CoreOS Live Installer" --id wavelet-live {
         mitigations=auto,nosmt \\
         ignition.firstboot \\
         ignition.platform.id=metal \\
-        coreos.liveiso=$live_label${live_karg:+ $live_karg}
+        coreos.liveiso=$live_label systemd.show_status=0${live_karg:+ $live_karg}
     initrdefi (hd0,$live_part)/images/pxeboot/initrd.img (hd0,$live_part)/images/ignition.img
 }
 EOF

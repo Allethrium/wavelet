@@ -604,6 +604,13 @@ wv_stage 0x56 "Finalizing"
 systemctl disable wavelet_install_client.service
 rm -rf /etc/systemd/system/wavelet_install_client.service
 # Manually restart console to launch userspace build process
+# Boot 1 injected systemd.show_status=0
+# This prevents the systemd job line competing with the progress display
+if command -v rpm-ostree >/dev/null 2>&1; then
+	rpm-ostree kargs --delete=systemd.show_status=0 >/dev/null 2>&1 || true
+else
+	sed -i -E 's/ systemd\.show_status=0//' /boot/loader/entries/*.conf 2>/dev/null || true
+fi
 # Show the completion frame on the console briefly before the terminal switches under it.
 wv_stage 0xFF "Installation complete"
 sleep 4

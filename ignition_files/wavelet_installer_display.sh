@@ -19,10 +19,12 @@
 
 UNIT=""
 ROLE=""
+START_TS_ARG=""
 while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--unit) UNIT="$2"; shift 2;;
 		--role) ROLE="$2"; shift 2;;
+		--start) START_TS_ARG="$2"; shift 2;;
 		*) echo "unknown arg: $1" >&2; exit 2;;
 	esac
 done
@@ -132,7 +134,17 @@ FAILED=0
 FAILED_LABEL=""
 DONE=0
 SEEN_ANY=0
-START_TS=$(date +%s)
+# Installer wallclock
+START_TS=""
+if [[ "$START_TS_ARG" =~ ^[0-9]+$ ]]; then
+	START_TS="$START_TS_ARG"
+elif [[ -r /var/roothome/.wavelet_install_start ]]; then
+	START_TS="$(sed -nE 's/^WAVELET_INSTALL_START=([0-9]+).*$/\1/p' /var/roothome/.wavelet_install_start | head -1)"
+fi
+if [[ ! "$START_TS" =~ ^[0-9]+$ ]]; then
+	START_TS="$(awk '/^btime /{print $2; exit}' /proc/stat 2>/dev/null)"
+fi
+[[ "$START_TS" =~ ^[0-9]+$ ]] || START_TS="$(date +%s)"
 FRAME=0
 FRAME_COLS=()
 DISP_COLS=80
@@ -160,7 +172,13 @@ bar_line() {
 		if (( i < filled )); then bar+="█"; else bar+="░"; fi
 	done
 	local elapsed=$(( $(date +%s) - START_TS ))
-	printf ' [%s] %3d%%  (%02d:%02d)' "$bar" "$pct" $(( elapsed / 60 )) $(( elapsed % 60 ))
+	(( elapsed < 0 )) && elapsed=0
+	if (( elapsed >= 3600 )); then
+		printf ' [%s] %3d%%  (%02d:%02d:%02d)' "$bar" "$pct" \
+			$(( elapsed / 3600 )) $(( elapsed % 3600 / 60 )) $(( elapsed % 60 ))
+	else
+		printf ' [%s] %3d%%  (%02d:%02d)' "$bar" "$pct" $(( elapsed / 60 )) $(( elapsed % 60 ))
+	fi
 }
 
 spinner() { printf '%s' "${FRAMES[FRAME % ${#FRAMES[@]}]}"; }
@@ -178,7 +196,8 @@ emit_frame() {
 	(( pad < 0 )) && pad=0
 	top=$(( (DISP_ROWS - ${#L[@]}) / 2 ))
 	(( top < 0 )) && top=0
-	printf '\033[2J\033[H'
+	# Redraw in place
+	printf '\033[H'
 	for (( i = 0; i < top; i++ )); do printf '\n'; done
 	for i in "${!L[@]}"; do
 		col=""
@@ -190,6 +209,7 @@ emit_frame() {
 		printf '%*s%s%s\033[K\n' "$pad" '' "$col" "${L[$i]}"
 		[[ -n "$col" ]] && printf '%s' "$NC"
 	done
+	printf '\033[0J'
 }
 
 stopped_frame() {

@@ -563,7 +563,7 @@ generate_coreos_image() {
 	# Because we are working (very) locally, and not passing secrets at this point, it isn't so much of a big deal.
 	coreOShttpEntry="menuentry  'Decoder FCOS V.${coreosVersion} HTTP live boot' --class fedora --class gnu-linux --class gnu --class os {
 echo -e '\nLoading CoreOS kernel...'
-linuxefi (http,$(hostname):8080)/pxe/${kernel##*/} coreos.live.rootfs_url=http://$SVR_HOSTNAME:8080/pxe/${rootfs##*/} ignition.firstboot ignition.platform.id=metal ignition.config.url=${configURL}
+linuxefi (http,$(hostname):8080)/pxe/${kernel##*/} coreos.live.rootfs_url=http://$SVR_HOSTNAME:8080/pxe/${rootfs##*/} ignition.firstboot ignition.platform.id=metal ignition.config.url=${configURL} systemd.show_status=0
 echo 'Loading Fedora CoreOS initial ramdisk...'
 initrdefi (http,$(hostname):8080)/pxe/${initrd##*/}
 echo 'Booting Fedora CoreOS...'
@@ -579,7 +579,7 @@ configure_tftpboot(){
 		LABEL pxeboot
 		KERNEL ${kernel##*/}
 		INITRD ${initrd##*/},${rootfs##*/}
-		APPEND coreos.inst.ignition.config.url=${configURL}
+		APPEND coreos.inst.ignition.config.url=${configURL} systemd.show_status=0
 		IPAPPEND 2
 	EOF
 	# Generate grub.cfg (for UEFI)
@@ -725,7 +725,7 @@ clamav_seed_from_dir(){
 	local owner="root" group="root"
 	getent passwd clamupdate >/dev/null 2>&1 && { owner="clamupdate"; group="clamupdate"; }
 	chown "$owner:$group" "$CLAMAV_DB_DIR"
-	chmod 0750 "$CLAMAV_DB_DIR"
+	chmod 0755 "$CLAMAV_DB_DIR"
 	for f in "${CLAMAV_FILES[@]}"; do
 		[[ "$dir/$f" == "$CLAMAV_DB_DIR/$f" ]] || install -o "$owner" -g "$group" -m 0644 "$dir/$f" "$CLAMAV_DB_DIR/$f" || return 1
 	done
@@ -740,6 +740,7 @@ clamav_seed_from_dir(){
 		for f in sha256sums staged_utc "${CLAMAV_FILES[@]}"; do
 			[[ -f "$dir/$f" ]] && cp -f "$dir/$f" /var/home/wavelet/http/clamav/
 		done
+		chown -R wavelet:wavelet /var/home/wavelet/http/clamav
 		chmod 0644 /var/home/wavelet/http/clamav/* 2>/dev/null
 		echo "	[clamav] Definitions available to clients at https://${SVR_HOSTNAME:-<server>}:8443/clamav/ (server copy age: ${CLAMAV_SEED_AGE_DAYS}d)."
 	fi
@@ -1132,14 +1133,17 @@ fi
 # Set PXE_COMPLETE=1 flag in wavelet.conf only after successful completion
 echo "PXE_COMPLETE=1" >> "/etc/wavelet.conf"
 
-# Ensure the wavelet user owns the http folder, and set +x and read perms on http folder and subfolders
-chmod -R 0755 "/var/home/wavelet/http"
-chown -R wavelet "/var/home/wavelet/"
-chown -R wavelet-root "/var/home/wavelet-root"
+# Final permission pass for the webroot folders
+chown -R wavelet:wavelet "/var/home/wavelet/"
+chown -R wavelet-root:wavelet-root "/var/home/wavelet-root"
 chown -R kea:root "/var/lib/tftpboot"
-# Remove executable bit from all FILES in http (folders need +x for apache to traverse them)
-find "/var/home/wavelet/http/" -type f -print0 | xargs -0 chmod 644
-find "/var/home/wavelet/http-php/" -type f -print0 | xargs -0 chmod 644
+# Add read +traverse
+chmod -R a+rX "/var/home/wavelet/http" "/var/home/wavelet/http-php"
+chmod a+x "/var/home/wavelet" "/var/home/wavelet/http" "/var/home/wavelet/http/pxe" 2>/dev/null || true
+# Files should not be executable
+find "/var/home/wavelet/http/" "/var/home/wavelet/http-php/" -type f -print0 | xargs -0 -r chmod 644
+# Restore SELinux labels
+restorecon -R "/var/home/wavelet/http" "/var/home/wavelet/http-php" "/var/home/wavelet/config" >/dev/null 2>&1 || true
 echo -e "	PXE bootable images completed and populated in http serverdir, client provisioning should now be available..\n"
 # Clean up
 rm -rf "/var/home/wavelet/pxe"
@@ -1259,6 +1263,13 @@ sed -i '/^After=wavelet_installer.service$/d' /etc/systemd/system/kmsconvt@tty1.
 systemctl enable kmsconvt@tty1.service
 
 # Restart kmsconvt@tty1 to reload UI and start userland build process, which will run under the WAVELET user
+# Boot 1 injected systemd.show_status=0
+# This prevents the systemd job line competing with the progress display
+if command -v rpm-ostree >/dev/null 2>&1; then
+	rpm-ostree kargs --delete=systemd.show_status=0 >/dev/null 2>&1 || true
+else
+	sed -i -E 's/ systemd\.show_status=0//' /boot/loader/entries/*.conf 2>/dev/null || true
+fi
 # Show the completion frame on the console briefly before the terminal switches under it.
 wv_stage 0xFF "Installation complete"
 sleep 4
