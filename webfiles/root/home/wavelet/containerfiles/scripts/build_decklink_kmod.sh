@@ -54,10 +54,29 @@ trap 'rm -rf "$WORK"' EXIT
 PAYLOAD="$WORK/payload"
 mkdir -p "$PAYLOAD"
 
-artifact="$(find "$VENDOR_DIR" -maxdepth 1 -type f \
-    \( -iname 'Blackmagic_Desktop_Video*' -o -iname 'desktopvideo*' \) \
-    ! -name '*.sha256' | head -n1 || true)"
-[[ -n "$artifact" ]] || { echo "FATAL: no Desktop Video artifact in $VENDOR_DIR" >&2; exit 1; }
+# Pick the vendor artifact by content
+artifact=""
+for candidate in "$VENDOR_DIR"/*; do
+    [[ -f "$candidate" ]] || continue
+    base="$(basename "$candidate")"
+    case "$base" in
+        *.ref|*.sha256) continue ;;
+        Blackmagic_Desktop_Video*|desktopvideo*) ;;
+        *) continue ;;
+    esac
+    mime="$(file -b --mime-type "$candidate")"
+    case "$mime" in
+        application/gzip|application/x-tar|application/x-gzip|application/x-rpm)
+            artifact="$candidate"
+            break
+            ;;
+    esac
+done
+[[ -n "$artifact" ]] || {
+    echo "FATAL: no usable Desktop Video artifact (gzip/tar/rpm) in $VENDOR_DIR" >&2
+    echo "       contents: $(ls -A "$VENDOR_DIR" 2>/dev/null | tr '\n' ' ')" >&2
+    exit 1
+}
 echo "[decklink] artifact: $(basename "$artifact")"
 
 EXTRACT="$WORK/extract"
@@ -197,10 +216,7 @@ Source0:        kmod-decklink-%{version}.tar
 %define _binary_debuginfo_exclude /lib/modules/*
 %define __brp_strip %{nil}
 
-# Ensure kernel version consistency.  Use the kernel-core-uname-r virtual
-# provides (full uname incl. arch): a literal `Requires: kernel = <uname>`
-# compares the arch suffix as part of the EVR and never matches, because
-# FCOS/bootc images carry no `kernel` meta package either.
+# Ensure kernel version consistency.
 Requires:       kernel-core-uname-r = $KERNEL_VERSION
 
 %description

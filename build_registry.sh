@@ -176,6 +176,7 @@ build_container_image(){
         "${build_args[@]}" \
         -v="$waveletdir/webfiles/root/home/wavelet/containerfiles:/mount:z" \
         -f "$waveletdir/webfiles/root/home/wavelet/containerfiles/$containerFile" \
+        "$waveletdir/webfiles/root/home/wavelet/containerfiles" \
         >> "$waveletdir/logs/build_registry_$imageTarget.log" 2>&1; then
         echo -e "$GREEN	Built $imageTarget successfully${NC}"
         # Export to registry

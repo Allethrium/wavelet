@@ -16,12 +16,14 @@ FROM ${REGISTRY}/${BASE_TAG}:latest
 # Re-declaration of bootc args
 ARG LAYER_MODE=bootc
 
-RUN if [ "$LAYER_MODE" = "bootc" ]; then \
-        dnf install -y kernel-devel-matched gcc make elfutils-libelf-devel \
-                       dkms rpm-build cpio file tar xz; \
+RUN BASE_KVER=$(ls /lib/modules | head -n1) && \
+    echo "[decklink] pinning kernel-devel to ${BASE_KVER}" && \
+    if [ "$LAYER_MODE" = "bootc" ]; then \
+        dnf install -y "kernel-devel-${BASE_KVER}" gcc make elfutils-libelf-devel \
+                       dkms rpm-build cpio file tar xz zstd; \
     else \
-        rpm-ostree install -y kernel-devel-matched gcc make elfutils-libelf-devel \
-                            dkms rpm-build cpio file tar xz; \
+        rpm-ostree install -y "kernel-devel-${BASE_KVER}" gcc make elfutils-libelf-devel \
+                            dkms rpm-build cpio file tar xz zstd; \
     fi
 
 COPY scripts/build_decklink_kmod.sh /tmp/build_decklink_kmod.sh
