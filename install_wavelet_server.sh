@@ -1088,11 +1088,10 @@ if [[ -z "${MOK_PASSWORD:-}" ]]; then
 	MOK_PASSWORD="testlab123"
 	echo -e "${RED}	NOTE: MOK_PASSWORD not defined in the config file - defaulting to 'testlab123'.${NC}"
 fi
-echo -e "	MOK_PASSWORD is required on *every* provisioned host: on first boot each machine
+echo -e "\n	MOK_PASSWORD is required on *every* provisioned host: on first boot each machine
 	shows a blue MokManager screen asking to confirm Secure Boot key enrollment.
-	The engineer types this password there (once per machine): ${GREEN}$MOK_PASSWORD${NC}"
-# ENABLE_BLACKMAGIC rides in the generated /etc/wavelet.conf so the first-boot
-# installers (wavelet_install_packages.sh) select the DeckLink overlay layer.
+	The engineer types this password there (once per machine):\n 	${GREEN}$MOK_PASSWORD${NC}"
+# ENABLE_BLACKMAGIC is appended to /etc/wavelet.conf
 if [[ -z "${ENABLE_BLACKMAGIC:-}" ]]; then
 	ENABLE_BLACKMAGIC=0
 fi
