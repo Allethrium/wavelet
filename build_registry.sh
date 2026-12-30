@@ -10,12 +10,17 @@ NC="\033[0m"
 
 # FCOS stream.  F45+ is bootc-era.  MUST be passed as the 3rd argument:
 # stable | testing | next  (validated in Main, below).
-#export FCOS_STREAM
+# export FCOS_STREAM
 
 USE_BOOTC="${USE_BOOTC:-1}"
 
 # Max attempts for any single build/pull/push before we give up
 MAX_RETRIES="${MAX_RETRIES:-3}"
+
+# ClamAV definition freshness
+CVD_FRESH_HOURS="${CVD_FRESH_HOURS:-24}"
+# Set FORCE_CVD_UPDATE=1 to bypass the freshness check entirely.
+FORCE_CVD_UPDATE="${FORCE_CVD_UPDATE:-0}"
 
 ETCD_SOURCE="quay.io/coreos/etcd:v3.7.2"
 
@@ -221,7 +226,7 @@ pull_registry_images(){
 
 generate_self_signed_certs(){
 	# Generate self-signed CA and server certificates for the deployment server
-	echo -e "Generating self-signed CA and server certificates for HTTPD..."
+	echo "	Generating self-signed CA and server certificates for HTTPD..."
 	mkdir -p "$HOME/.config/var/ssl/certs"
 	mkdir -p "$HOME/.config/var/ssl/private"
 	# Generate CA private key and certificate
@@ -318,7 +323,7 @@ is_valid_ultragrid_appimage(){
 
 configure_httpd(){
   # Spins up an HTTPD server which will provide the coreos images
-	echo -e "Generating Apache Podman container and systemd service file"
+	echo "	Generating Apache Podman container and systemd service file"
 	mkdir -p "$HOME/.config/var/www"
 	mkdir -p "$HOME/.config/var/lib/httpd"
 	cat > "$HOME/.config/var/lib/httpd/httpd.conf" << EOF
@@ -483,7 +488,7 @@ EOF
 		# Start by default on boot
 		WantedBy=default.target
 	EOF
-	echo -e "\nApache Podman container generated, service has been enabled in systemd, starting service now..\n"
+	echo -e "\n	Apache Podman container generated, service has been enabled in systemd, starting service now..\n"
 	# Note we don't specify a firewall zone here, but could add detection logic?
 	podman pull docker.io/library/httpd:latest
 	systemctl --user daemon-reload; systemctl --user restart httpd.service
@@ -493,18 +498,18 @@ EOF
 	# Do a curl test here to ensure we have expected output
 	cmd="$(curl -k "https://$(hostname):8443/test.txt" 2>/dev/null)"
 	if [[ "$cmd" == "Test" ]]; then
-		echo "Hostname Test successful, HTTPD server is running!"
+		echo "	Hostname Test successful, HTTPD server is running!"
 	else
-		echo "HTTPD server is not functional, check container and firewall settings!"
+		echo "	HTTPD server is not functional, check container and firewall settings!"
 		exit 1
 	fi
 	cmd="$(curl -k "https://${ip}:8443/test.txt" 2>/dev/null)"
 	if [[ "$cmd" == "Test" ]]; then
-		echo "IP SAN HTTPD Test successful"
+		echo "	IP SAN HTTPD Test successful"
 	else
-		echo "HTTPD server is not functional with IP address, TLS connections using anything other than hostname may fail!"
+		echo "	HTTPD server is not functional with IP address, TLS connections using anything other than hostname may fail!"
 	fi
-	echo "Downloading UltraGrid AppImages (patched Continuous, and current targeted upstream release)"
+	echo "	Downloading UltraGrid AppImages (patched Continuous, and current targeted upstream release)"
 	local ug_cont="$HOME/.config/var/www/UltraGrid-continuous-x86_64.AppImage"
 	if ! is_valid_ultragrid_appimage "$ug_cont"; then
 		# No valid cached copy.  Only download if the remote is actually good.
@@ -653,11 +658,11 @@ get_registry_for_push(){
 	fi
     # Quick connectivity test
 	if curl -sk -q "https://$(hostname -f):5000/v2"; then
-		echo -e "${GREEN}Registry running and responding to curl!${NC}"
+		echo -e "${GREEN}	Registry running and responding to curl!${NC}"
 		hostname -f
 		return 0
 	else
-		echo -e "${RED}Registry not responding, restarting and trying again..${NC}"
+		echo -e "${RED}	Registry not responding, restarting and trying again..${NC}"
 		systemctl --user restart registry.service
 		sleep 2
 		configure_registry
@@ -753,10 +758,34 @@ stage_clamav_definitions(){
     local files=(main.cvd daily.cvd bytecode.cvd)
     local f attempt delay ok
     mkdir -p "$clam_dir" || return 1
+    # Skip the download entirely when we already have fresh CVD files
+    local force_update="$FORCE_CVD_UPDATE"
+    local fresh_hours="$CVD_FRESH_HOURS"
+    local staged_utc="$clam_dir/staged_utc"
+    if (( ! force_update )) && [[ -f "$staged_utc" ]]; then
+        local staged_epoch now_epoch age_hours
+        staged_epoch=$(date -d "$(cat "$staged_utc")" +%s 2>/dev/null) || staged_epoch=0
+        now_epoch=$(date +%s)
+        age_hours=$(( (now_epoch - staged_epoch) / 3600 ))
+        # Also verify all three files exist, are non-empty, and pass magic check
+        local all_valid=1
+        for f in "${files[@]}"; do
+            if [[ ! -s "$clam_dir/$f" ]] || [[ "$(head -c 11 "$clam_dir/$f")" != "ClamAV-VDB:" ]]; then
+                all_valid=0
+                break
+            fi
+        done
+        if (( all_valid )) && (( age_hours < fresh_hours )); then
+            echo -e "${GREEN}	ClamAV definitions are fresh (${age_hours}h old, threshold ${fresh_hours}h) - skipping download.${NC}"
+            echo -e "	Served at https://$(hostname -f):8443/clamav/"
+            return 0
+        fi
+        echo -e "${YELLOW}	ClamAV definitions are stale (${age_hours}h old, threshold ${fresh_hours}h) - will re-download.${NC}"
+    fi
     # Official path first
     #   https://docs.clamav.net/appendix/CvdPrivateMirror.html
     if command -v cvd &>/dev/null; then
-        echo -e "${GREEN}Staging ClamAV definitions into $clam_dir via cvdupdate ..${NC}"
+        echo -e "${GREEN}	Staging ClamAV definitions into $clam_dir via cvdupdate ..${NC}"
         cvd config set --dbdir "$clam_dir" >/dev/null 2>&1 || true
         if cvd update; then
             local missing=0
@@ -765,8 +794,8 @@ stage_clamav_definitions(){
             done
             if (( ! missing )); then
                 (cd "$clam_dir" && sha256sum "${files[@]}" > sha256sums)
-                date -u +%Y-%m-%dT%H:%M:%SZ > "$clam_dir/staged_utc"
-                chmod 0644 "$clam_dir"/*.cvd "$clam_dir/sha256sums" "$clam_dir/staged_utc"
+                date -u +%Y-%m-%dT%H:%M:%SZ > "$staged_utc"
+                chmod 0644 "$clam_dir"/*.cvd "$clam_dir/sha256sums" "$staged_utc"
                 echo -e "${GREEN}	ClamAV definitions staged: $(du -sh "$clam_dir" | cut -f1) total.${NC}"
                 echo -e "	Served at https://$(hostname -f):8443/clamav/"
                 return 0
@@ -775,8 +804,7 @@ stage_clamav_definitions(){
             echo -e "${YELLOW}	cvdstage update failed - falling back to direct download.${NC}"
         fi
     fi
-
-    echo -e "${GREEN}Staging ClamAV definitions into $clam_dir ..${NC}"
+    echo -e "${GREEN}	Staging ClamAV definitions into $clam_dir ..${NC}"
     for f in "${files[@]}"; do
         # NOTE: database.clamav.net 403s both HEAD requests and the default
         # curl User-Agent - use GET with a ClamAV-style UA.
@@ -841,20 +869,20 @@ build_desktopvideo_rpm(){
         -f "$cf_dir/$containerfile" \
         "$cf_dir" \
         >> "$waveletdir/logs/build_registry_desktopvideo.log" 2>&1; then
-        echo -e "${RED}Failed to build Desktop Video builder - check build_registry_desktopvideo.log${NC}"
+        echo -e "${RED}	Failed to build Desktop Video builder - check build_registry_desktopvideo.log${NC}"
         return 1
     fi
     local container_name="desktopvideo-builder-run"
     if ! podman create --name "$container_name" --security-opt label=disable \
         "localhost/$image_name" \
         >> "$waveletdir/logs/build_registry_desktopvideo.log" 2>&1; then
-        echo -e "${RED}Failed to create Desktop Video builder container${NC}"
+        echo -e "${RED}	Failed to create Desktop Video builder container${NC}"
         podman rmi -f "localhost/$image_name" >/dev/null 2>&1 || true
         return 1
     fi
     if ! podman cp "$container_name:/output/rpms/." "$output_dir" \
         >> "$waveletdir/logs/build_registry_desktopvideo.log" 2>&1; then
-        echo -e "${RED}Failed to copy Desktop Video RPMs out of builder${NC}"
+        echo -e "${RED}	Failed to copy Desktop Video RPMs out of builder${NC}"
         podman rm -f "$container_name" >/dev/null 2>&1 || true
         podman rmi -f "localhost/$image_name" >/dev/null 2>&1 || true
         return 1
@@ -864,7 +892,7 @@ build_desktopvideo_rpm(){
     cp "$output_dir"/kmod-decklink-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
     cp "$output_dir"/desktopvideo-userspace-*.rpm "$cf_dir/rpms/" 2>/dev/null || true
     ls -la "$cf_dir/rpms"/{kmod-decklink,desktopvideo-userspace}-*.rpm 2>/dev/null \
-        || echo -e "${RED}No DeckLink RPMs produced${NC}"
+        || echo -e "${RED}	No DeckLink RPMs produced${NC}"
 }
 
 configure_registry(){
@@ -922,10 +950,10 @@ configure_registry(){
 	systemctl --user daemon-reload && systemctl --user restart registry.service
 	sleep 2
 	if curl -sk -q "https://$(hostname -f):5000/v2"; then
-		echo -e "${GREEN}Registry running and responding to curl!${NC}"
+		echo -e "${GREEN}	Registry running and responding to curl!${NC}"
 		test_podman_registry || exit 1
 	else
-		echo -e "${RED}Registry not responding, restarting and trying again..${NC}"
+		echo -e "${RED}	Registry not responding, restarting and trying again..${NC}"
 		systemctl --user restart registry.service
 		sleep 2
 		configure_registry
@@ -936,20 +964,20 @@ test_podman_registry() {
     local registry_addr
     registry_addr="${REGISTRY_ADDR:-$(hostname -f)}"
     local ref="${registry_addr}:5000/nonexistent:latest"
-    echo -e "${YELLOW}Testing Podman registry connectivity with ${ref}...${NC}"
+    echo -e "${YELLOW}	Testing Podman registry connectivity with ${ref}...${NC}"
     local output
     output=$(podman pull "$ref" 2>&1)
     if echo "$output" | grep -qiE "manifest unknown|not found|unauthorized"; then
-        echo -e "${GREEN}Podman can talk to the registry.${NC}"
+        echo -e "${GREEN}	Podman can talk to the registry.${NC}"
         return 0
     else
-        echo -e "${RED}Podman registry test failed: ${output}${NC}"
+        echo -e "${RED}	Podman registry test failed: ${output}${NC}"
         return 1
     fi
 }
 
 check_firewall_ports() {
-    echo "Firewall ports needed (run as root or use ufw/firewall-cmd as user):"
+    echo "	Firewall ports needed (run as root or use ufw/firewall-cmd as user):"
     echo "  5000/tcp,udp - Registry"
     echo "  8080/tcp     - HTTPD (http)"
     echo "  8443/tcp     - HTTPD (https)"
@@ -969,16 +997,16 @@ check_required_packages(){
     done
 
     if [[ ${#missing_packages[@]} -gt 0 ]]; then
-        echo -e "${RED}Error: The following required packages/commands are missing:${NC}"
+        echo -e "${RED}	Error: The following required packages/commands are missing:${NC}"
         for pkg in "${missing_packages[@]}"; do
             echo -e "  - $pkg"
         done
-        echo -e "${RED}Please install the required packages and try again.${NC}"
-        echo -e "${GREEN}On Fedora/RHEL/CentOS: dnf install podman openssl curl wget jq createrepo_c${NC}"
-        echo -e "${GREEN}On Ubuntu/Debian: apt-get install podman openssl curl wget jq createrepo-c${NC}"
+        echo -e "${RED}	Please install the required packages and try again.${NC}"
+        echo -e "${GREEN}	On Fedora/RHEL/CentOS: dnf install podman openssl curl wget jq createrepo_c${NC}"
+        echo -e "${GREEN}	On Ubuntu/Debian: apt-get install podman openssl curl wget jq createrepo-c${NC}"
         exit 1
     else
-        echo -e "${GREEN}All required packages and commands are available.${NC}"
+        echo -e "${GREEN}	All required packages and commands are available.${NC}"
     fi
 }
 
@@ -1167,10 +1195,10 @@ if [[ -z "$ENABLE_BLACKMAGIC" ]]; then
 fi
 unset _c _v
 generate_mok_cert || {
-    echo -e "${RED}MOK generation failed - install media will not carry a MOK.${NC}"
+    echo -e "${RED}	MOK generation failed - install media will not carry a MOK.${NC}"
 }
 if [[ "${ENABLE_BLACKMAGIC:-0}" == "1" ]]; then
-    echo -e "\n${GREEN}ENABLE_BLACKMAGIC=1 - building optional DeckLink layer.${NC}"
+    echo -e "\n${GREEN}	ENABLE_BLACKMAGIC=1 - building optional DeckLink layer.${NC}"
     if [[ ! -f "$HOME/.config/var/ssl/mok/MOK.der" ]]; then
         echo -e "${RED}	No bench MOK available - the DeckLink layer will be unsigned.${NC}"
     fi
@@ -1186,11 +1214,11 @@ if [[ "${ENABLE_BLACKMAGIC:-0}" == "1" ]]; then
 		if build_desktopvideo_rpm; then
 			rebuild_container_image "coreos_overlay_client${OVERLAY_SUFFIX}_decklink" "Containerfile.decklink"
 		else
-			echo -e "${RED}DeckLink RPM build failed - see build_registry_desktopvideo.log${NC}"
+			echo -e "${RED}	DeckLink RPM build failed - see build_registry_desktopvideo.log${NC}"
 		fi
 	fi
 else
-    echo -e "\n${GREEN}DeckLink layer not enabled (ENABLE_BLACKMAGIC != 1) - skipping.${NC}"
+    echo -e "\n${GREEN}	DeckLink layer not enabled (ENABLE_BLACKMAGIC != 1) - skipping.${NC}"
 fi
 
 rebuild_container_image "tftpd" "Containerfile.tftpd"
@@ -1200,7 +1228,7 @@ rebuild_container_image "radiusd" "Containerfile.radiusd"
 rebuild_container_image "php-fpm-redis" "Containerfile.php-fpm-redis"
 
 pull_registry_images
-echo -e "${GREEN}Registry base images generated and stored in the registry on this host."
-echo "Wavelet setup can be configured to utilize this registry by defining -reg=$(hostname) via install_wavelet_server.sh"
-echo "This is so that the wavelet installer may download the application tarball${NC}"
+echo -e "${GREEN}	Registry base images generated and stored in the registry on this host."
+echo "	Wavelet setup can be configured to utilize this registry by defining -reg=$(hostname) via install_wavelet_server.sh"
+echo "	This is so that the wavelet installer may download the application tarball${NC}"
 check_firewall_ports
