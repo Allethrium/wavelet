@@ -11,6 +11,7 @@ wv_stage() {
 
 WV_DISPLAY_PID=""
 WV_ORIG_VT=""
+WV_ORIG_PRINTK=""
 # Set to 1 on the client
 WV_CLIENT=0
 # Optional --role passthrough for the progress display.
@@ -42,7 +43,7 @@ wv_find_part_by_content() {
 
 wv_persist_install_start() {
 	# Persist the wall-clock counter
-	local root_part boot_part rootmnt bootmnt f
+	local root_part boot_part rootmnt bootmnt f injected=0
 	udevadm settle --timeout=30 >/dev/null 2>&1
 	partprobe "$install_device" >/dev/null 2>&1 || true
 	# Prefer the filesystem labels coreos-installer writes with a fallback
@@ -64,9 +65,20 @@ wv_persist_install_start() {
 	if [[ -n "$boot_part" ]] && mount -o rw "/dev/$boot_part" "$bootmnt" 2>/dev/null; then
 		for f in "$bootmnt"/loader/entries/*.conf; do
 			[[ -f "$f" ]] || continue
-			grep -q "systemd.show_status" "$f" || \
+			grep -q "systemd.show_status" "$f" && continue
+			if grep -qE '^options ' "$f"; then
 				sed -i -E 's/^(options .*)$/\1 systemd.show_status=0/' "$f"
+				injected=1
+				echo "	Injected systemd.show_status=0 into ${f##*/}:"
+				sed -nE 's/^(options .*)$/		\1/p' "$f"
+			else
+				echo "	WARNING: ${f##*/} has no 'options' line; show_status karg NOT injected." >&2
+			fi
 		done
+		if (( ! injected )); then
+			echo "	WARNING: no BLS entry carries systemd.show_status=0; the systemd job line" >&2
+			echo "	may flicker against the progress bar on install boots." >&2
+		fi
 		umount "$bootmnt" 2>/dev/null
 	else
 		echo "	WARNING: /boot partition not found; systemd status line may flicker on later boots." >&2
@@ -114,6 +126,9 @@ wv_display_start() {
 	fi
 	local -a disp_extra=()
 	[[ -n "$WV_DISPLAY_ROLE" ]] && disp_extra=(--role "$WV_DISPLAY_ROLE")
+	# Quiet the kernel console for the duration of the display
+	WV_ORIG_PRINTK="$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null)"
+	[[ "$WV_ORIG_PRINTK" =~ ^[0-9]+$ ]] && echo 1 > /proc/sys/kernel/printk 2>/dev/null
 	setsid /usr/bin/bash "$disp" --unit "$unit" "${disp_extra[@]}" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
@@ -126,6 +141,11 @@ wv_display_stop() {
 	# Stop the progress display
 	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
 	WV_DISPLAY_PID=""
+	# Restore the kernel console loglevel.
+	if [[ "$WV_ORIG_PRINTK" =~ ^[0-9]+$ ]]; then
+		echo "$WV_ORIG_PRINTK" > /proc/sys/kernel/printk 2>/dev/null
+		WV_ORIG_PRINTK=""
+	fi
 	# Hand the console back to the VT holding the shell or rescue prompt.
 	if [[ -n "$WV_ORIG_VT" ]]; then
 		chvt "$WV_ORIG_VT" 2>/dev/null

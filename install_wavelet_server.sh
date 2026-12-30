@@ -715,7 +715,7 @@ build_image(){
 	#	**OPTIONAL**
 	#   4 OFFLINE (ext4)       - FULL mode only: all provisioning data, labelled "wavelet-offline"
 	#
-	echo -e "\n **	Building GPT USB install image (${DEPLOYMENT_MODE}) **\n"
+	echo -e "\n		**	Building GPT USB install image (${DEPLOYMENT_MODE}) **\n"
 	local base_iso="${1:-}"
 	if [[ -z "$base_iso" ]]; then
 		base_iso="$(find_base_isos)" ## FIX THIS

@@ -15,6 +15,7 @@ wv_stage() {
 }
 
 WV_DISPLAY_PID=""
+WV_ORIG_PRINTK=""
 WV_ORIG_VT=""
 wv_pick_vt() {
 	# First VT that exists, is not the active one, and has no session on it.
@@ -48,6 +49,8 @@ wv_display_start() {
 		echo "	No free VT for the progress display; continuing without it."
 		return 0
 	fi
+	WV_ORIG_PRINTK="$(awk '{print $1}' /proc/sys/kernel/printk 2>/dev/null)"
+	[[ "$WV_ORIG_PRINTK" =~ ^[0-9]+$ ]] && echo 1 > /proc/sys/kernel/printk 2>/dev/null
 	setsid /usr/bin/bash "$disp" --unit "$unit" </dev/null >"/dev/tty$vt" 2>&1 &
 	WV_DISPLAY_PID=$!
 	disown "$WV_DISPLAY_PID" 2>/dev/null
@@ -59,6 +62,10 @@ wv_display_start() {
 wv_display_stop() {
 	# Stops the progress display
 	[[ -n "$WV_DISPLAY_PID" ]] && kill "$WV_DISPLAY_PID" 2>/dev/null
+	if [[ "$WV_ORIG_PRINTK" =~ ^[0-9]+$ ]]; then
+		echo "$WV_ORIG_PRINTK" > /proc/sys/kernel/printk 2>/dev/null
+		WV_ORIG_PRINTK=""
+	fi
 	# Hand the console back to the VT holding the shell or rescue prompt.
 	if [[ -n "$WV_ORIG_VT" ]]; then
 		chvt "$WV_ORIG_VT" 2>/dev/null

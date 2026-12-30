@@ -150,11 +150,20 @@ FRAME_COLS=()
 DISP_COLS=80
 DISP_ROWS=24
 exec 3>&1
-sz="$(stty size <&3 2>/dev/null)"
-if [[ "${sz%% *}" =~ ^[0-9]+$ && "${sz##* }" =~ ^[0-9]+$ ]]; then
-	DISP_ROWS="${sz%% *}"
-	DISP_COLS="${sz##* }"
-fi
+probe_size() {
+	# Read the real VT geometry
+	local sz r c
+	sz="$(stty size <&3 2>/dev/null)"
+	r="${sz%% *}"; c="${sz##* }"
+	[[ "$r" =~ ^[0-9]+$ && "$c" =~ ^[0-9]+$ ]] || return 1
+	(( r >= 10 && c >= 40 )) || return 1
+	DISP_ROWS="$r"
+	DISP_COLS="$c"
+	return 0
+}
+probe_size || true
+# Re-check geometry if the console is resized
+trap 'probe_size || true' WINCH
 
 global_pct() {
 	# Integer percent of the *entire* install (across all boot phases).
@@ -183,11 +192,10 @@ bar_line() {
 
 spinner() { printf '%s' "${FRAMES[FRAME % ${#FRAMES[@]}]}"; }
 
-# Emits the frame centered in the terminal.  Lines are plain text; colour is
-# carried separately in FRAME_COLS so the width maths stays honest.
 emit_frame() {
+	# Emits the frame centered in the terminal.	
 	local -a L=("$@")
-	local n w=0 pad top i col
+	local n w=0 pad top i col out=""
 	for n in "${L[@]}"; do
 		(( ${#n} > w )) && w=${#n}
 	done
@@ -196,9 +204,8 @@ emit_frame() {
 	(( pad < 0 )) && pad=0
 	top=$(( (DISP_ROWS - ${#L[@]}) / 2 ))
 	(( top < 0 )) && top=0
-	# Redraw in place
-	printf '\033[H'
-	for (( i = 0; i < top; i++ )); do printf '\n'; done
+	out+=$'\033[H'
+	for (( i = 0; i < top; i++ )); do out+=$'\033[2K\n'; done
 	for i in "${!L[@]}"; do
 		col=""
 		case "${FRAME_COLS[$i]:-}" in
@@ -206,10 +213,12 @@ emit_frame() {
 			G) col="$GREEN";;
 			Y) col="$YELLOW";;
 		esac
-		printf '%*s%s%s\033[K\n' "$pad" '' "$col" "${L[$i]}"
-		[[ -n "$col" ]] && printf '%s' "$NC"
+		out+=$(printf '%*s' "$pad" '')
+		out+=$'\033[2K'"$col${L[$i]}"$'\033[K\n'
+		[[ -n "$col" ]] && out+="$NC"
 	done
-	printf '\033[0J'
+	out+=$'\033[0J'
+	printf '%s' "$out"
 }
 
 stopped_frame() {
@@ -325,10 +334,12 @@ unit_active() {
 
 cleanup() {
 	# Leave the final frame on screen; do not clear.
-	printf '\n'
+	printf '\n\033[?25h'
 	exit "${1:-0}"
 }
 trap 'cleanup 0' INT TERM
+# Hide the hardware cursor
+printf '\033[?25l'
 
 
 #####
