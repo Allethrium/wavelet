@@ -1,0 +1,17 @@
+#	Blackmagic Desktop Video helper daemon, modified from the vendor unit.
+#
+#	-n keeps the helper in the foreground
+#	Requires the wavelet_desktopvideo SELinux module
+
+[Unit]
+Description=DesktopVideo helper daemon
+After=syslog.target local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib64/blackmagic/DesktopVideo/DesktopVideoHelper -n
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -966,6 +966,15 @@ if [[ -f "/var/lib/wavelet/selinux/my-haveged.pp" ]]; then
 fi
 systemctl enable haveged --now
 
+# DesktopVideo SELinux module
+if [[ -f "/var/lib/wavelet/selinux/wavelet_desktopvideo.pp" ]]; then
+    semodule -i "/var/lib/wavelet/selinux/wavelet_desktopvideo.pp"
+fi
+if [[ -x /usr/lib64/blackmagic/DesktopVideo/DesktopVideoHelper ]]; then
+    restorecon /etc/systemd/system/DesktopVideoHelper.service 2>/dev/null || true
+    systemctl enable --now DesktopVideoHelper.service
+fi
+
 # Wavelet modules are now preprovisioned on both the server and clients, and processed in the installer script
 # So we don't need to handle them here.
 # This function is largely inactive now, since the appImage provides its own libraries on pinned versions.

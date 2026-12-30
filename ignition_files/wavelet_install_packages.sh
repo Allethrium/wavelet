@@ -1165,6 +1165,18 @@ install_packages(){
 		/usr/sbin/semodule -i /var/lib/wavelet/selinux/my-haveged.pp
 	fi
 
+	# SELinux DesktopVideo module
+	desktopvideo_pp=$(/usr/bin/find /var/wavelet_root -name "wavelet_desktopvideo.pp" -type f | head -n 1)
+	if [[ -n "$desktopvideo_pp" ]]; then
+		/usr/bin/cp -f "$desktopvideo_pp" /var/lib/wavelet/selinux/wavelet_desktopvideo.pp
+		/usr/sbin/semodule -i /var/lib/wavelet/selinux/wavelet_desktopvideo.pp
+	fi
+	# DesktopVideoHelper daemon
+	if [[ -x /usr/lib64/blackmagic/DesktopVideo/DesktopVideoHelper ]]; then
+		/usr/sbin/restorecon /etc/systemd/system/DesktopVideoHelper.service 2>/dev/null || true
+		/usr/bin/systemctl enable --now DesktopVideoHelper.service
+	fi
+
 	# Polkit rules
 	# Note we want to preserve the tabs in the polkit rules for readability
 	if [[ "$1" == *"decoder" ]]; then
